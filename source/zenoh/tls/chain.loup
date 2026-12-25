@@ -1,0 +1,132 @@
+@mode(host.dual)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+# Ports: io/zenoh-link-commons/src/tls.rs (partial)
+
+# Whether certificates lead to one that is trusted, when no name is to be compared: a client's, and a server's when its name is
+# not to be looked at. (With a name, `loup.crypto.x509.verify` does it.)
+
+from loup.crypto.encoding.der import (derChildren, derSlice, derTLV);
+from loup.crypto.x509.parsed import (ParsedCert, X509Error, X509Key, parseCertificate, signedBy);
+
+const MOST_CERTIFICATES: int = 10;
+const MOST_CHECKS: int = 24;
+const SIGNS: int = 0x8000;
+const SIGNS_CERTIFICATES: int = 0x0400;
+
+const OID_USES: list[int] = [0x55, 0x1d, 0x25];
+const USE_CLIENT: list[int] = [0x2b, 6, 1, 5, 5, 7, 3, 2];
+
+# Whether a certificate that is only for some uses is for clients. (`ParsedCert` tells it of servers only.)
+func isForClients(der: list[int]): bool {
+    let whole = derTLV(der, 0);
+    let body = derTLV(der, whole[1]);
+    for (part in derChildren(der, body[1], body[2])) {
+        if (part[0] == 0xa3) {
+            let all = derTLV(der, part[1]);
+            for (x in derChildren(der, all[1], all[2])) {
+                let fields = derChildren(der, x[1], x[2]);
+                if (derSlice(der, fields[0][1], fields[0][2]) == OID_USES) {
+                    let value = derSlice(der, fields[fields.length() - 1][1], fields[fields.length() - 1][2]);
+                    let uses = derTLV(value, 0);
+                    for (u in derChildren(value, uses[1], uses[2])) { if (derSlice(value, u[1], u[2]) == USE_CLIENT) { return true; } }
+                }
+            }
+        }
+    }
+    return false;
+}
+func isFor(c: ParsedCert, clients: bool): bool {
+    if (not c.hasEku or c.ekuAny) { return true; }
+    return if (clients) { isForClients(c.der) } else { c.ekuServerAuth };
+}
+
+func checkTimes(c: ParsedCert, now: int): void {
+    if (now < c.notBefore) { throw X509Error("certificate_not_yet_valid", "a certificate is not valid yet"); }
+    if (now > c.notAfter) { throw X509Error("certificate_expired", "a certificate has expired"); }
+    if (c.unknownCritical) { throw X509Error("unsupported_critical_extension", "a certificate has a critical extension that is not known"); }
+}
+# Whether `c` may have signed a certificate below which there are `below` others that sign.
+func checkIssuer(c: ParsedCert, below: int, clients: bool, now: int): void {
+    checkTimes(c, now);
+    if (not c.isCa or (c.keyUsage >= 0 and (c.keyUsage & SIGNS_CERTIFICATES) == 0)) {
+        throw X509Error("not_a_ca", "a certificate was signed by one that may not do that");
+    }
+    if (c.pathLen >= 0 and below > c.pathLen) { throw X509Error("path_too_long", "more certificates in a row than a CA allows"); }
+    if (not isFor(c, clients)) { throw X509Error("wrong_key_usage", "a CA is not for this use"); }
+    # (a CA that is only for some names: which those are is not compared here, so it is not trusted)
+    if (c.hasNameConstraints) { throw X509Error("name_constraint", "a CA is only for some names, and names are not compared here"); }
+}
+
+class Search {
+    let _sent: list[ParsedCert];
+    let _trusted: list[ParsedCert];
+    let _clients: bool;
+    let _now: int;
+    var _checks: int;
+    var _failure: X509Error;
+    pub func constructor(sent: list[ParsedCert], trusted: list[ParsedCert], clients: bool, now: int) {
+        self._sent = sent;
+        self._trusted = trusted;
+        self._clients = clients;
+        self._now = now;
+        self._checks = 0;
+        self._failure = X509Error("unknown_issuer", "no certificate that is trusted has signed the other side's");
+    }
+    safe modifier func _signed(c: ParsedCert, by: ParsedCert, below: int): bool {
+        if (c.issuer != by.subject or self._checks >= MOST_CHECKS) { return false; }
+        self._checks = self._checks + 1;
+        try {
+            checkIssuer(by, below, self._clients, self._now);
+            if (not signedBy(c, by.key)) { throw X509Error("bad_signature", "a certificate's signature is wrong"); }
+            return true;
+        } catch (X509Error as e) {
+            self._failure = e;
+            return false;
+        }
+    }
+    # Whether there is a way from the sent certificate `c` to a trusted one; `used` are those on the way so far.
+    pub safe modifier func leads(c: ParsedCert, used: list[int]): bool {
+        let below = used.length() - 1;
+        for (t in self._trusted) { if (self._signed(c, t, below)) { return true; } }
+        for (i in 1..self._sent.length()) {
+            if (not used.contains(i) and self._signed(c, self._sent[i], below)) {
+                var next = used.slice(0, used.length());
+                next.push(i);
+                if (self.leads(self._sent[i], next)) { return true; }
+            }
+        }
+        return false;
+    }
+    pub func failure(): X509Error { return self._failure; }
+}
+
+## The key of the first certificate of `chain`, if it is valid at `now` (YYYYMMDDHHMMSS) and `anchors` say that it can be trusted.
+## `clients`: it has to be for a client, else for a server. An `X509Error` if not.
+pub safe func verifyWithoutName(chain: list[list[int]], anchors: list[list[int]], clients: bool, now: int): X509Key {
+    if (chain.length() == 0) { throw X509Error("no_certificate", "the other side sent no certificate"); }
+    if (chain.length() > MOST_CERTIFICATES) { throw X509Error("path_too_long", "the other side sent too many certificates"); }
+    var sent: list[ParsedCert] = [];
+    for (i in 0..chain.length()) {
+        try {
+            sent.push(parseCertificate(chain[i]));
+        } catch (X509Error as e) {
+            # (one that cannot be read may not be needed; the first one is)
+            if (i == 0) { throw e; }
+        }
+    }
+    let first = sent[0];
+    checkTimes(first, now);
+    if (first.keyUsage >= 0 and (first.keyUsage & SIGNS) == 0) { throw X509Error("wrong_key_usage", "the certificate's key is not for signatures"); }
+    if (not isFor(first, clients)) {
+        throw X509Error("wrong_key_usage", "the certificate is not for a TLS " + (if (clients) { "client" } else { "server" }));
+    }
+    var trusted: list[ParsedCert] = [];
+    for (a in anchors) {
+        if (a == chain[0]) { return first.key; }
+        try { trusted.push(parseCertificate(a)); } catch (X509Error as e) { continue; }
+    }
+    let s = Search(sent, trusted, clients, now);
+    if (not s.leads(first, [0])) { throw s.failure(); }
+    return first.key;
+}

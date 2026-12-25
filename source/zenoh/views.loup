@@ -1,0 +1,18 @@
+@mode(host.dual)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+
+# Views of bytes that are freed.
+
+from io.buffer import (BufferView);
+
+# (the bytes that `BufferView.of` is given are never freed in a native program, unless they are in a field)
+class Held {
+    let _data: bytes;
+    pub func constructor(data: bytes) { self._data = data; }
+    pub func view(): BufferView { return BufferView.of(self._data); }
+}
+## A view of a copy of `data`: use this in place of `BufferView.of`.
+pub func viewOf(data: bytes): BufferView {
+    let h = Held(data);
+    return h.view();
+}

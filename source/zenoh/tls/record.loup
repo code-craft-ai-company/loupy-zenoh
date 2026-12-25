@@ -1,0 +1,152 @@
+@mode(host.dual)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+
+# The records of TLS 1.3 (RFC 8446 §5): each has at most 16384 bytes, encrypted with its number.
+
+from io.buffer import (Buffer, BufferView);
+from loup.crypto.aead.aesgcm import (aesgcmOpen, aesgcmSeal);
+from loup.crypto.aead.chacha20poly1305 import (chacha20poly1305OpenBytes, chacha20poly1305SealBytes);
+from loup.crypto.tls.error import (TlsError, ALERT_BAD_RECORD_MAC, ALERT_INTERNAL_ERROR, ALERT_RECORD_OVERFLOW, ALERT_UNEXPECTED_MESSAGE);
+from loup.crypto.tls.keyschedule import (TLS_CHACHA20_POLY1305_SHA256, nextTrafficSecret, trafficIv, trafficKey);
+from zenoh.views import (viewOf);
+
+pub const CHANGE_CIPHER: int = 20;
+pub const ALERT: int = 21;
+pub const HANDSHAKE: int = 22;
+pub const DATA: int = 23;
+pub const RECORD_HEAD: int = 5;
+pub const MOST_PLAIN: int = 16384;
+pub const MOST_SECRET: int = 16640;
+const TAG: int = 16;
+## So many records can have one key.
+pub const MOST_RECORDS: int = 8388608;
+
+pub func intsOf(b: bytes): list[int] {
+    let n = b.length();
+    var out: list[int] = [];
+    for (var i = 0; i < n; i = i + 1) { out.push(b[i]); }
+    return out;
+}
+
+# What was in a record.
+pub class Opened {
+    pub let kind: int;
+    pub let content: BufferView;
+    pub func constructor(kind: int, content: BufferView) {
+        self.kind = kind;
+        self.content = content;
+    }
+}
+
+## The keys of one direction. With an empty secret there are none yet.
+pub class Protection {
+    let _suite: int;
+    var _secret: list[int];
+    var _key: bytes;
+    var _iv: bytes;
+    var _number: int;
+    # The content of a record with its type after it.
+    let _plain: Buffer;
+
+    pub func constructor(suite: int, secret: list[int]) {
+        self._suite = suite;
+        self._secret = secret;
+        self._key = b"";
+        self._iv = b"";
+        self._number = 0;
+        self._plain = Buffer.allocate(if (secret.length() > 0) { MOST_PLAIN + 1 } else { 1 });
+        if (secret.length() > 0) { self._derive(); }
+    }
+    safe modifier func _derive(): void {
+        let key = trafficKey(self._suite, self._secret);
+        let iv = trafficIv(self._suite, self._secret);
+        self._key = bytesFromInts(key);
+        self._iv = bytesFromInts(iv);
+        self._number = 0;
+    }
+    pub func isActive(): bool { return self._key.length() > 0; }
+    ## How many records there were with this key.
+    pub func records(): int { return self._number; }
+
+    # Each record has another, and none comes twice with one key.
+    safe modifier func _nonce(): bytes {
+        if (self._key.length() == 0 or self._number > MOST_RECORDS + 1024) {
+            throw TlsError(ALERT_INTERNAL_ERROR, "internal_error", "there is no key for a record");
+        }
+        let iv = self._iv;
+        let n = self._number;
+        var out: list[int] = [iv[0], iv[1], iv[2], iv[3]];
+        for (var i = 0; i < 8; i = i + 1) { out.push(iv[4 + i] ^ ((n >> (56 - 8 * i)) & 255)); }
+        self._number = n + 1;
+        return bytesFromInts(out);
+    }
+
+    ## A whole record with this content, of at most `MOST_PLAIN` bytes.
+    pub safe modifier func seal(kind: int, content: BufferView): BufferView {
+        let nonce = self._nonce();
+        let plain = self._plain;
+        plain.clear();
+        plain.append(content);
+        let end = bytesFromInts([kind]);
+        let last = viewOf(end);
+        plain.append(last);
+        let n = plain.length() + TAG;
+        let head = bytesFromInts([DATA, 3, 3, n >> 8, n & 255]);
+        let all = plain.filled();
+        let inner = all.toBytes();
+        let out = Buffer.allocate(n + RECORD_HEAD);
+        let first = viewOf(head);
+        out.append(first);
+        let boxed = self._sealed(nonce, head, inner);
+        let rest = viewOf(boxed);
+        out.append(rest);
+        return out.filled();
+    }
+    func _sealed(nonce: bytes, head: bytes, inner: bytes): bytes {
+        if (self._suite == TLS_CHACHA20_POLY1305_SHA256) { return chacha20poly1305SealBytes(self._key, nonce, head, inner); }
+        let out = aesgcmSeal(intsOf(self._key), intsOf(nonce), intsOf(head), intsOf(inner));
+        return bytesFromInts(out);
+    }
+    ## What is in a record, of which these are the head and the rest. Every way in which it can be wrong is one error.
+    pub safe modifier func open(head: bytes, body: bytes): Opened {
+        let nonce = self._nonce();
+        var inner: bytes = b"";
+        var good = true;
+        try { inner = self._opened(nonce, head, body); } catch (Exception as e) { good = false; }
+        if (not good) { throw TlsError(ALERT_BAD_RECORD_MAC, "bad_record_mac", "a record was changed, or has another key"); }
+        if (inner.length() > MOST_PLAIN + 1) { throw TlsError(ALERT_RECORD_OVERFLOW, "record_overflow", "a record is too long"); }
+        # (zeros may come after the type)
+        var end = inner.length();
+        while (end > 0 and inner[end - 1] == 0) { end = end - 1; }
+        if (end == 0) { throw TlsError(ALERT_UNEXPECTED_MESSAGE, "unexpected_message", "a record of no type"); }
+        let whole = viewOf(inner);
+        return Opened(inner[end - 1], whole.slice(0, end - 1));
+    }
+    func _opened(nonce: bytes, head: bytes, body: bytes): bytes {
+        if (self._suite == TLS_CHACHA20_POLY1305_SHA256) { return chacha20poly1305OpenBytes(self._key, nonce, head, body); }
+        let out = aesgcmOpen(intsOf(self._key), intsOf(nonce), intsOf(head), intsOf(body));
+        return bytesFromInts(out);
+    }
+
+    ## Go on with the next key.
+    pub safe modifier func update(): void {
+        self._secret = nextTrafficSecret(self._suite, self._secret);
+        self._derive();
+    }
+    pub safe modifier func wipe(): void {
+        self._secret = [];
+        self._key = b"";
+        self._iv = b"";
+        let plain = self._plain;
+        plain.clear();
+    }
+}
+
+## A record that is not encrypted. `version` is 0x0301 for a client's first, else 0x0303.
+pub func plainRecord(kind: int, version: int, content: list[int]): BufferView {
+    let n = content.length();
+    var out: list[int] = [kind, version >> 8, version & 255, n >> 8, n & 255];
+    for (x in content) { out.push(x); }
+    let b = bytesFromInts(out);
+    return viewOf(b);
+}

@@ -7,27 +7,38 @@ from zenoh.error import (ZenohError, E_ZENOH_ARGUMENT);
 from zenoh.protocol.core import (PEER);
 from zenoh.router.node import (SCOUTING_ADDRESS);
 from zenoh.session.api import (SessionConfig);
+from zenoh.session.security_files import (SecurityFiles);
 
 ## `tcp/127.0.0.1:7447`: a client of the router there. `peer`: a peer, with `,listen=<locator>` and `,connect=<locator>` as often
-## as wanted, and `,scouting=<address>` for where to find others, nothing for not at all.
-pub func sessionConfigOf(text: string): SessionConfig {
+## as wanted, and `,scouting=<address>` for where to find others, nothing for not at all. After both, options for TLS and
+## authentication, such as `,tls-ca=<file>`, `,user=<name>,password-file=<file>`.
+pub safe func sessionConfigOf(text: string): SessionConfig {
     let parts = text.split(",");
-    if (parts[0] != "peer") { return SessionConfig(connect=[text]); }
+    let peer = parts[0] == "peer";
     var listen: list[string] = [];
-    var connect: list[string] = [];
+    var connect: list[string] = if (peer) { [] } else { [parts[0]] };
     var scouting = SCOUTING_ADDRESS;
+    let files = SecurityFiles();
     for (i in 1..parts.length()) {
         let p = parts[i];
-        if (p.startsWith("listen=")) {
-            listen.push(p.substring(7, p.length()));
-        } else if (p.startsWith("connect=")) {
-            connect.push(p.substring(8, p.length()));
-        } else if (p.startsWith("scouting=")) {
-            scouting = p.substring(9, p.length());
+        let at = p.indexOf("=");
+        let name = if (at < 0) { p } else { p.substring(0, at) };
+        let value = if (at < 0) { "" } else { p.substring(at + 1, p.length()) };
+        if (at > 0 and files.takesValue(name)) {
+            files.give(name, value);
+        } else if (at < 0 and files.isSwitch(name)) {
+            files.give(name, "");
+        } else if (peer and at > 0 and name == "listen") {
+            listen.push(value);
+        } else if (peer and at > 0 and name == "connect") {
+            connect.push(value);
+        } else if (peer and at > 0 and name == "scouting") {
+            scouting = value;
         } else {
-            throw ZenohError(E_ZENOH_ARGUMENT, "'" + p + "' is not listen=<locator>, connect=<locator> or scouting=<address>");
+            throw ZenohError(E_ZENOH_ARGUMENT, "'" + p + "' is not an option of a " + (if (peer) { "peer" } else { "client" }));
         }
     }
+    if (not peer) { return SessionConfig(connect=connect, tls=files.tls(), auth=files.auth()); }
     return SessionConfig(mode=PEER, connect=connect, listen=if (listen.length() == 0) { ["tcp/[::]:0"] } else { listen },
-        scouting=scouting);
+        scouting=scouting, tls=files.tls(), auth=files.auth());
 }

@@ -1,0 +1,95 @@
+@mode(host.scripted)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+
+# Who gets in with which password: two links joined to each other. (RSA keys take too long in the interpreter; they are in
+# tests/interop/security.py.)
+
+from debug.assert import (expect, expectEq, expectThrows);
+from io.buffer import (Buffer);
+from zenoh.protocol.core import (CLIENT, ROUTER, ZenohId);
+from zenoh.transport.auth import (AUTH_RANDOM_BYTES, AuthConfig, Authenticator, dictionaryOf);
+from zenoh.transport.link import (Link, LinkConfig, LinkEvent);
+
+func randomOf(seed: int): bytes {
+    var out: list[int] = [];
+    for (var i = 0; i < AUTH_RANDOM_BYTES; i = i + 1) { out.push((i * 7 + seed) & 255); }
+    return bytesFromInts(out);
+}
+func part(c: AuthConfig?, seed: int): Authenticator? {
+    match c {
+        Some(x) => { return Some(Authenticator(x, randomOf(seed))); }
+        None => { return None; }
+    }
+}
+safe func carry(edits a: Link, edits b: Link): void {
+    let out = Buffer.allocate(70000);
+    while (a.nextOutput(out, 0)) {
+        let room = b.room();
+        room.append(out.filled());
+        out.clear();
+        b.received(0);
+    }
+}
+func ending(events: list[LinkEvent]): string {
+    var out = "";
+    for (e in events) {
+        match e {
+            LinkEvent.Up(id, role) => { out = out + "up"; }
+            LinkEvent.Down(why) => { out = out + "down: " + why; }
+            _ => {}
+        }
+    }
+    return out;
+}
+# What the side that opens, and the side that is asked, have to say.
+safe func between(opener: AuthConfig?, other: AuthConfig?): (string, string) {
+    let a = Link(LinkConfig(ZenohId.parse("a1"), CLIENT, 10000, 65535, 100000, false, part(opener, 1)), true, 0);
+    let b = Link(LinkConfig(ZenohId.parse("b2"), ROUTER, 10000, 65535, 100000, false, part(other, 99)), false, 0);
+    for (i in 0..2) {
+        carry(edits: a, edits: b);
+        b.accept();
+        carry(edits: b, edits: a);
+    }
+    return (ending(a.takeEvents()), ending(b.takeEvents()));
+}
+func ann(password: string): AuthConfig? { return Some(AuthConfig("ann", password)); }
+func door(): AuthConfig? { return Some(AuthConfig("", "", dictionaryOf("ann:secret\nbob:other"))); }
+
+safe func test_who_knows_the_password_gets_in() {
+    let r = between(ann("secret"), door());
+    expectEq(r.0, "up", "the side that opens");
+    expectEq(r.1, "up", "the side that is asked");
+}
+safe func test_who_does_not_stays_out() {
+    let nobody: AuthConfig? = None;
+    for (who in [ann("other"), ann("Secret"), Some(AuthConfig("carl", "secret")), nobody]) {
+        let r = between(who, door());
+        expect(r.0.startsWith("down"), "the side that opens: " + r.0);
+        expect(r.1.startsWith("down"), "the side that is asked: " + r.1);
+    }
+}
+safe func test_a_side_that_does_not_ask() {
+    let nobody: AuthConfig? = None;
+    let r = between(ann("secret"), nobody);
+    expect(r.0.startsWith("down"), "who has a password does not talk to one who asks for none: " + r.0);
+    let s = between(nobody, nobody);
+    expectEq(s.0 + " " + s.1, "up up", "none on both sides");
+}
+safe func test_the_reason_does_not_tell_whether_the_user_exists() {
+    let wrongPassword = between(ann("other"), door());
+    let wrongUser = between(Some(AuthConfig("carl", "secret")), door());
+    expectEq(wrongPassword.0, wrongUser.0, "what the other side is told");
+}
+func test_files_of_passwords() {
+    let d = dictionaryOf("\n ann : a:b \r\nbob:x\n");
+    expectEq(d.length(), 2, "two users");
+    expectEq(d.get("ann").unwrap(), "a:b", "only the first : divides");
+    expectThrows(func(): void { let x = dictionaryOf("ann"); }, "ZenohError");
+    expectThrows(func(): void { let x = dictionaryOf(":x"); }, "ZenohError");
+    expectThrows(func(): void { let x = dictionaryOf("ann:"); }, "ZenohError");
+}
+func test_configurations_that_cannot_work() {
+    expectThrows(func(): void { let x = AuthConfig("ann", ""); }, "ZenohError");
+    expectThrows(func(): void { let x = AuthConfig("", "secret"); }, "ZenohError");
+    expectThrows(func(): void { let x = AuthConfig("", "", {}, "no key"); }, "ZenohError");
+}

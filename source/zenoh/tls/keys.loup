@@ -1,0 +1,219 @@
+@mode(host.dual)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+
+# Keys and certificates from PEM text: what the files hold that `openssl` and others write.
+
+from io.buffer import (Buffer);
+from loup.crypto.curve.ed25519 import (ed25519PublicKey, ed25519Sign);
+from loup.crypto.encoding.der import (DER_INTEGER, DER_OCTET_STRING, DER_OID, DER_SEQUENCE, derChildren, derInteger, derSlice, derTLV);
+from loup.crypto.encoding.pem import (pemDecode);
+from loup.crypto.pke.rsa import (RsaPrivateKey);
+from loup.crypto.pke.rsa_pss import (rsaPssSignSha256);
+from loup.crypto.sign.ecdsa import (ecdsaP256SignSha256);
+from loup.crypto.sign.ecdsa_nist import (ecdsaP384SignSha384);
+from loup.crypto.tls.signature import (ECDSA_SECP256R1_SHA256, ECDSA_SECP384R1_SHA384, ED25519, RSA_PSS_RSAE_SHA256);
+from loup.crypto.x509.parsed import (KEY_ED25519, KEY_P256, KEY_P384, KEY_RSA);
+from zenoh.error import (ZenohError, E_ZENOH_ARGUMENT);
+
+func bad(why: string): ZenohError { return ZenohError(E_ZENOH_ARGUMENT, why); }
+
+pub class PemBlock {
+    pub let label: string;
+    pub let der: list[int];
+    pub func constructor(label: string, der: list[int]) {
+        self.label = label;
+        self.der = der;
+    }
+}
+func utf8(text: string): bytes {
+    let b = Buffer.allocate(text.byteLength() + 1);
+    b.appendText(text);
+    let all = b.filled();
+    return all.toBytes();
+}
+pub func asciiInts(text: string): list[int] {
+    var out: list[int] = [];
+    let b = utf8(text);
+    for (i in 0..b.length()) { out.push(b[i]); }
+    return out;
+}
+
+## All blocks of a PEM text, in their order. What is between them is skipped.
+pub func pemBlocks(text: string): list[PemBlock] {
+    var out: list[PemBlock] = [];
+    let parts = text.split("-----BEGIN ");
+    for (i in 1..parts.length()) {
+        let part = parts[i];
+        let at = part.indexOf("-----");
+        if (at < 0) { throw bad("a PEM text has no whole header"); }
+        let label = part.substring(0, at);
+        let end = part.indexOf("-----END " + label + "-----");
+        if (end < 0) { throw bad("a PEM text has no end of its " + label); }
+        let whole = "-----BEGIN " + part.substring(0, end) + "-----END " + label + "-----\n";
+        try {
+            out.push(PemBlock(label, pemDecode(asciiInts(whole.replace("\r", "")))));
+        } catch (Exception as e) {
+            throw bad("a PEM text has a " + label + " that is not base64");
+        }
+    }
+    return out;
+}
+
+## The certificates of a PEM text, each in DER.
+pub func certificatesOf(text: string): list[list[int]] {
+    var out: list[list[int]] = [];
+    for (b in pemBlocks(text)) { if (b.label == "CERTIFICATE") { out.push(b.der); } }
+    if (out.length() == 0) { throw bad("there is no certificate in the PEM text"); }
+    return out;
+}
+
+# The content of a sequence that is all of `der`, as [tag, start, end, next] for each element.
+func sequence(der: list[int]): list[list[int]] {
+    let t = derTLV(der, 0);
+    if (t[0] != DER_SEQUENCE or t[3] != der.length()) { throw bad("a key is not in the form that its PEM header says"); }
+    return derChildren(der, t[1], t[2]);
+}
+func numberAt(der: list[int], parts: list[list[int]], i: int): list[int] {
+    if (i >= parts.length() or parts[i][0] != DER_INTEGER) { throw bad("a key has no number where one is to be"); }
+    return derInteger(der, parts[i][1], parts[i][2]);
+}
+
+## An RSA key: the numbers with the highest byte first.
+pub class RsaPair {
+    pub let n: list[int];
+    pub let e: list[int];
+    pub let secret: RsaPrivateKey;
+    pub func constructor(n: list[int], e: list[int], secret: RsaPrivateKey) {
+        self.n = n;
+        self.e = e;
+        self.secret = secret;
+    }
+}
+## PKCS #1, "RSA PRIVATE KEY".
+pub func rsaPairOf(der: list[int]): RsaPair {
+    let p = sequence(der);
+    let n = numberAt(der, p, 1);
+    let secret = RsaPrivateKey(numberAt(der, p, 4), numberAt(der, p, 5), numberAt(der, p, 6), numberAt(der, p, 7),
+        numberAt(der, p, 8), n.length());
+    return RsaPair(n, numberAt(der, p, 2), secret);
+}
+## PKCS #1, "RSA PUBLIC KEY": the modulus and the exponent.
+pub func rsaPublicOf(der: list[int]): list[list[int]] {
+    let p = sequence(der);
+    return [numberAt(der, p, 0), numberAt(der, p, 1)];
+}
+
+const OID_RSA: list[int] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1];
+const OID_EC: list[int] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1];
+const OID_P256: list[int] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7];
+const OID_P384: list[int] = [0x2b, 0x81, 0x04, 0x00, 0x22];
+const OID_ED25519: list[int] = [0x2b, 0x65, 0x70];
+
+## A key to sign handshakes with.
+pub class SigningKey {
+    ## As in `X509Key`.
+    pub let kind: int;
+    let _secret: list[int];
+    let _rsa: RsaPair?;
+    pub func constructor(kind: int, secret: list[int], rsa: RsaPair?) {
+        self.kind = kind;
+        self._secret = secret;
+        self._rsa = rsa;
+    }
+    ## TLS's number for the way in which this key signs.
+    pub func scheme(): int {
+        if (self.kind == KEY_P256) { return ECDSA_SECP256R1_SHA256; }
+        if (self.kind == KEY_P384) { return ECDSA_SECP384R1_SHA384; }
+        if (self.kind == KEY_ED25519) { return ED25519; }
+        return RSA_PSS_RSAE_SHA256;
+    }
+    ## `salt` is 32 random bytes, which RSA needs.
+    pub func sign(content: list[int], salt: list[int]): list[int] {
+        if (self.kind == KEY_P256) { return signatureDer(ecdsaP256SignSha256(self._secret, content)); }
+        if (self.kind == KEY_P384) { return signatureDer(ecdsaP384SignSha384(self._secret, content)); }
+        if (self.kind == KEY_ED25519) { return ed25519Sign(self._secret, content); }
+        let r: RsaPair = self._rsa!;
+        return rsaPssSignSha256(r.secret, r.n, content, salt);
+    }
+}
+
+# An ECDSA signature as TLS sends it: a sequence of two integers.
+func signatureDer(rs: list[list[int]]): list[int] {
+    var body: list[int] = [];
+    for (number in rs) {
+        var at = 0;
+        while (at + 1 < number.length() and number[at] == 0) { at = at + 1; }
+        let padded = number[at] >= 128;
+        body.push(DER_INTEGER);
+        body.push(number.length() - at + (if (padded) { 1 } else { 0 }));
+        if (padded) { body.push(0); }
+        for (i in at..number.length()) { body.push(number[i]); }
+    }
+    # (less than 128 bytes: two numbers of at most 49, and their heads)
+    var out: list[int] = [DER_SEQUENCE, body.length()];
+    for (b in body) { out.push(b); }
+    return out;
+}
+
+func paddedTo(n: int, b: list[int]): list[int] {
+    if (b.length() > n) { throw bad("a private key is too long for its curve"); }
+    var out: list[int] = [];
+    for (i in b.length()..n) { out.push(0); }
+    for (x in b) { out.push(x); }
+    return out;
+}
+func curveKey(oid: list[int], secret: list[int]): SigningKey {
+    if (oid == OID_P256) { return SigningKey(KEY_P256, paddedTo(32, secret), None); }
+    if (oid == OID_P384) { return SigningKey(KEY_P384, paddedTo(48, secret), None); }
+    throw bad("a private key is on a curve that is not supported: P-256 and P-384 are");
+}
+# SEC 1, "EC PRIVATE KEY". `curve` is empty when the key has to say it itself.
+func ecKeyOf(der: list[int], curve: list[int]): SigningKey {
+    let p = sequence(der);
+    if (p.length() < 2 or p[1][0] != DER_OCTET_STRING) { throw bad("an EC private key without its number"); }
+    var oid = curve;
+    for (x in p) {
+        if (x[0] == 0xa0) {
+            let t = derTLV(der, x[1]);
+            if (t[0] == DER_OID) { oid = derSlice(der, t[1], t[2]); }
+        }
+    }
+    return curveKey(oid, derSlice(der, p[1][1], p[1][2]));
+}
+# PKCS #8, "PRIVATE KEY".
+func anyKeyOf(der: list[int]): SigningKey {
+    let p = sequence(der);
+    if (p.length() < 3 or p[1][0] != DER_SEQUENCE or p[2][0] != DER_OCTET_STRING) { throw bad("a private key without its parts"); }
+    let kind = derChildren(der, p[1][1], p[1][2]);
+    if (kind.length() == 0 or kind[0][0] != DER_OID) { throw bad("a private key of no kind"); }
+    let oid = derSlice(der, kind[0][1], kind[0][2]);
+    let inner = derSlice(der, p[2][1], p[2][2]);
+    if (oid == OID_RSA) { return SigningKey(KEY_RSA, [], Some(rsaPairOf(inner))); }
+    if (oid == OID_EC) {
+        if (kind.length() < 2 or kind[1][0] != DER_OID) { throw bad("an EC private key without a named curve"); }
+        return ecKeyOf(inner, derSlice(der, kind[1][1], kind[1][2]));
+    }
+    if (oid == OID_ED25519) {
+        let t = derTLV(inner, 0);
+        if (t[0] != DER_OCTET_STRING or t[2] - t[1] != 32) { throw bad("an Ed25519 private key has 32 bytes"); }
+        return SigningKey(KEY_ED25519, derSlice(inner, t[1], t[2]), None);
+    }
+    throw bad("a private key of a kind that is not supported: RSA, P-256, P-384 and Ed25519 are");
+}
+
+## The first private key of a PEM text.
+pub func signingKeyOf(text: string): SigningKey {
+    for (b in pemBlocks(text)) {
+        try {
+            if (b.label == "RSA PRIVATE KEY") { return SigningKey(KEY_RSA, [], Some(rsaPairOf(b.der))); }
+            if (b.label == "EC PRIVATE KEY") { return ecKeyOf(b.der, []); }
+            if (b.label == "PRIVATE KEY") { return anyKeyOf(b.der); }
+        } catch (ZenohError as e) {
+            throw e;
+        } catch (Exception as e) {
+            throw bad("a private key cannot be read: " + e.message);
+        }
+        if (b.label == "ENCRYPTED PRIVATE KEY") { throw bad("the private key is encrypted: that is not supported"); }
+    }
+    throw bad("there is no private key in the PEM text");
+}

@@ -30,7 +30,6 @@
 #     and routers that it is connected to all that its clients have, without being asked.
 #   - Clients, which have only this node. At a peer the program's own session is one of them.
 
-from io.buffer import (BufferView);
 from zenoh.error import (ZenohError, E_ZENOH_PROTOCOL);
 from zenoh.keyexpr import (includes, intersects, isConcrete);
 from zenoh.protocol.body import (DataBody, ReplyBody, Value);
@@ -45,6 +44,7 @@ from zenoh.router.gossip import (Found, Gossip);
 from zenoh.router.graph import (RouterGraph);
 from zenoh.router.nodes import (StatesOut);
 from zenoh.session.names import (KeyNames);
+from zenoh.views import (viewOf);
 
 ## How long a query is waited for that does not say so itself, in milliseconds.
 pub const DEFAULT_QUERY_TIMEOUT: int = 10000;
@@ -1093,7 +1093,7 @@ pub class Tables {
                 let p: Pending = f.pending.get(id).unwrap();
                 if (self._now >= p.deadline) {
                     let gone = f.pending.remove(id);
-                    let late = ReplyBody.Failure(Value(Encoding(0), BufferView.of(b"Timeout")), []);
+                    let late = ReplyBody.Failure(Value(Encoding(0), viewOf(b"Timeout")), []);
                     self._sendIfThere(p.source, NetworkMessage.Answer(Response(p.sourceId, fullExpr(""), p.qos, Some(f.id), 0, late)));
                     self._answered(p);
                 }

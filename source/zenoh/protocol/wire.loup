@@ -10,6 +10,7 @@
 
 from io.buffer import (Buffer, BufferView);
 from zenoh.error import (ZenohError, E_ZENOH_PROTOCOL);
+from zenoh.views import (viewOf);
 
 ## The bit that every message and extension header has for "extensions follow".
 pub const FLAG_Z: int = 128;
@@ -56,7 +57,10 @@ pub class WireWriter {
 
     pub func length(): int { return self._buf.length(); }
     pub func view(): BufferView { return self._buf.filled(); }
-    pub func toBytes(): bytes { return self._buf.filled().toBytes(); }
+    pub func toBytes(): bytes {
+        let all = self._buf.filled();
+        return all.toBytes();
+    }
     pub safe modifier func reset(): void {
         # (what one very large message took is not kept)
         if (self._buf.capacity() > 262144) { self._buf = Buffer.allocate(1024); }
@@ -98,7 +102,7 @@ pub class WireWriter {
     }
     pub safe modifier func raw(data: bytes): void {
         if (data.length() == 0) { return; }
-        self.view_(BufferView.of(data));
+        self.view_(viewOf(data));
     }
     pub safe modifier func view_(v: BufferView): void {
         self._room(v.length());
@@ -233,9 +237,15 @@ pub class WireReader {
         self._at = from_ + count;
         return self._data.slice(from_, from_ + count);
     }
-    pub safe modifier func raw(count: int): bytes { return self.part(count).toBytes(); }
+    pub safe modifier func raw(count: int): bytes {
+        let p = self.part(count);
+        return p.toBytes();
+    }
     pub safe modifier func rest(): BufferView { return self.part(self.remaining()); }
-    pub safe modifier func sized(): bytes { return self.sizedPart().toBytes(); }
+    pub safe modifier func sized(): bytes {
+        let p = self.sizedPart();
+        return p.toBytes();
+    }
     ## A length, and so many bytes, which are not copied.
     pub safe modifier func sizedPart(): BufferView { return self.part(self.zint()); }
     pub safe modifier func text(): string {

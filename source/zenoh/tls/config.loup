@@ -1,0 +1,51 @@
+@mode(host.dual)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+# Ports: io/zenoh-links/zenoh-link-tls/src/utils.rs (partial)
+
+# What a node needs for links with `tls/` in their locators.
+
+from zenoh.error import (ZenohError, E_ZENOH_ARGUMENT);
+from zenoh.tls.engine import (TlsParams);
+from zenoh.tls.keys import (SigningKey, certificatesOf, signingKeyOf);
+
+pub class TlsConfig {
+    let _roots: list[list[int]];
+    let _listenChain: list[list[int]];
+    let _listenKey: SigningKey?;
+    let _connectChain: list[list[int]];
+    let _connectKey: SigningKey?;
+    let _mutual: bool;
+    let _checksName: bool;
+
+    ## Everything is PEM text. `roots`: the certificates of the CAs that are trusted, for the servers that this node connects to,
+    ## and for the clients that connect to it. `certificate` and `key`: this node's own, for listening, with the certificates
+    ## between it and the CA after it. `connectCertificate` and `connectKey`: for connecting to one that asks for a certificate;
+    ## `certificate` and `key` if not said. `mutual`: who connects to this node must have a certificate too. `checksName` false:
+    ## a server's certificate does not have to be for the address that is connected to.
+    pub func constructor(roots: string = "", certificate: string = "", key: string = "", connectCertificate: string = "",
+            connectKey: string = "", mutual: bool = false, checksName: bool = true) {
+        if ((certificate == "") != (key == "") or (connectCertificate == "") != (connectKey == "")) {
+            throw ZenohError(E_ZENOH_ARGUMENT, "TLS: a certificate needs its key, and a key its certificate");
+        }
+        if (mutual and roots == "") { throw ZenohError(E_ZENOH_ARGUMENT, "TLS: to ask for certificates, the CA for them has to be given"); }
+        let none: list[list[int]] = [];
+        self._roots = if (roots == "") { none } else { certificatesOf(roots) };
+        self._listenChain = if (certificate == "") { none } else { certificatesOf(certificate) };
+        self._listenKey = if (key == "") { None } else { Some(signingKeyOf(key)) };
+        let chain = if (connectCertificate == "") { certificate } else { connectCertificate };
+        let secret = if (connectKey == "") { key } else { connectKey };
+        self._connectChain = if (chain == "") { none } else { certificatesOf(chain) };
+        self._connectKey = if (secret == "") { None } else { Some(signingKeyOf(secret)) };
+        self._mutual = mutual;
+        self._checksName = checksName;
+    }
+    pub func forListening(): TlsParams {
+        if (self._listenChain.length() == 0) { throw ZenohError(E_ZENOH_ARGUMENT, "TLS: a certificate and its key are needed to listen"); }
+        return TlsParams(self._roots, self._listenChain, self._listenKey, self._mutual);
+    }
+    pub func forConnecting(): TlsParams {
+        if (self._roots.length() == 0) { throw ZenohError(E_ZENOH_ARGUMENT, "TLS: the certificate of the CA is needed to connect"); }
+        return TlsParams(self._roots, self._connectChain, self._connectKey, false, self._checksName);
+    }
+}

@@ -1,0 +1,80 @@
+@mode(host.native)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+
+# Both ends of TLS in one program, without a network: `tls_ends <folder that tests/interop/pki.py made>/`. A line for each case. tests/interop/security.py runs it and knows what each line is to be.
+
+from io.buffer import (Buffer);
+from zenoh.tls.engine import (TlsEngine, TlsParams, TLS_RANDOM_BYTES);
+from zenoh.tls.keys import (certificatesOf, signingKeyOf, SigningKey);
+from zenoh.views import (viewOf);
+
+func rnd(): list[int] { var o: list[int] = []; let b: bytes = runtime.entropy().bytes(TLS_RANDOM_BYTES); for (i in 0..b.length()) { o.push(b[i]); } return o; }
+func certs(n: string): list[list[int]] { return certificatesOf(runtime.fs().readText(runtime.args()[0] + n)); }
+func key(n: string): SigningKey { return signingKeyOf(runtime.fs().readText(runtime.args()[0] + n)); }
+safe func move(edits a: TlsEngine, edits b: TlsEngine) { let o = a.takeOutput(); let v = o.filled(); b.received(v); }
+safe func textOf(e: TlsEngine): string {
+    let x = e;
+    let b = Buffer.allocate(100);
+    x.readInto(b);
+    let v = b.filled();
+    return v.toText();
+}
+safe func one(what: string, c: TlsParams, s: TlsParams, name: string, now: int = 20270101000000) {
+    let a = TlsEngine(c, false, name, now, rnd());
+    let b = TlsEngine(s, true, "", now, rnd());
+    for (i in 0..4) { move(edits: a, edits: b); move(edits: b, edits: a); }
+    var ok = "";
+    if (a.isOpen() and b.isOpen()) {
+        a.write(viewOf(b"hello")); b.write(viewOf(b"world"));
+        a.updateKey(); a.write(viewOf(b" again"));
+        move(edits: a, edits: b); move(edits: b, edits: a);
+        ok = textOf(a) + " / " + textOf(b);
+        a.close(); move(edits: a, edits: b);
+        ok = ok + " ended " + b.isEnded().to_string();
+    }
+    if (ok != "") { println(what + ": " + ok); } else { println(what + ": [" + a.failure() + "] [" + b.failure() + "]"); }
+}
+safe func changed(c: TlsParams, s: TlsParams) {
+    let a = TlsEngine(c, false, "localhost", 20270101000000, rnd());
+    let b = TlsEngine(s, true, "", 20270101000000, rnd());
+    for (i in 0..4) { move(edits: a, edits: b); move(edits: b, edits: a); }
+    a.write(viewOf(b"hello"));
+    let o = a.takeOutput();
+    let all = o.filled();
+    let data = all.toBytes();
+    var ints: list[int] = [];
+    for (i in 0..data.length()) { ints.push(if (i == 7) { data[i] ^ 1 } else { data[i] }); }
+    let v = viewOf(bytesFromInts(ints));
+    b.received(v);
+    println("a changed record: [" + b.failure() + "] and " + b.readableLength().to_string() + " bytes");
+}
+func main() {
+    let ca = certs("ca.pem");
+    let other = certs("other-ca.pem");
+    let none: list[list[int]] = [];
+    let plain = TlsParams(ca, none, None);
+    for (k in ["rsa", "p256", "p384", "ed25519"]) {
+        one(k, plain, TlsParams(none, certs("server-" + k + ".pem"), Some(key("server-" + k + ".key"))), "localhost");
+    }
+    let sec1 = TlsParams(none, certs("server-p256.pem"), Some(key("server-p256.sec1")));
+    one("sec1, ip", plain, sec1, "127.0.0.1");
+    one("pkcs1", plain, TlsParams(none, certs("server-rsa.pem"), Some(key("server-rsa.pkcs1"))), "localhost");
+    one("wrong ca", TlsParams(other, none, None), sec1, "localhost");
+    one("wrong name", plain, sec1, "example.com");
+    one("no name check", TlsParams(ca, none, None, false, false), sec1, "example.com");
+    one("no name check, wrong ca", TlsParams(other, none, None, false, false), sec1, "example.com");
+    one("wrong key", plain, TlsParams(none, certs("server-p256.pem"), Some(key("below.key"))), "localhost");
+    one("chain", plain, TlsParams(none, certs("below-chain.pem"), Some(key("below.key"))), "localhost");
+    one("chain without its middle", plain, TlsParams(none, certs("below.pem"), Some(key("below.key"))), "localhost");
+    one("expired", plain, sec1, "localhost", 20400101000000);
+    let m = TlsParams(ca, certs("server-p256.pem"), Some(key("server-p256.key")), true);
+    one("mtls none", plain, m, "localhost");
+    for (k in ["client", "client-rsa", "only-server", "stranger"]) {
+        one("mtls " + k, TlsParams(ca, certs(k + ".pem"), Some(key(k + ".key"))), m, "localhost");
+    }
+    one("mtls chain", TlsParams(ca, certs("below-chain.pem"), Some(key("below.key"))), m, "localhost");
+    one("mtls chain, no name", TlsParams(ca, certs("below-chain.pem"), Some(key("below.key")), false, false), m, "x y");
+    one("server cert for clients", plain, TlsParams(none, certs("client.pem"), Some(key("client.key"))), "localhost");
+    one("the same, no name", TlsParams(ca, none, None, false, false), TlsParams(none, certs("client.pem"), Some(key("client.key"))), "localhost");
+    changed(plain, sec1);
+}

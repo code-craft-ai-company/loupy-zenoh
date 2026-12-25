@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
 # Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
 # Ports: io/zenoh-links/zenoh-link-tcp/src/unicast.rs (partial)
+# Ports: io/zenoh-links/zenoh-link-tls/src/unicast.rs (partial)
 # Ports: io/zenoh-transport/src/unicast/universal/link.rs (partial)
 
-# A link on a TCP connection: tasks that read, write, and look at the time.
+# A link on a TCP connection, with TLS or without: tasks that read, write, and look at the time.
 
 from core.time import (Duration, sleep);
 from io.buffer import (Buffer);
@@ -13,10 +14,13 @@ from net.tcp import (Endpoint, Stream, connectTo);
 from system.time import (monotonicNs);
 from zenoh.error import (ZenohError, E_ZENOH_CONNECT);
 from zenoh.net.locator import (addressOf);
+from zenoh.net.secrets import (tlsTo);
 from zenoh.net.signal import (Signal);
 from zenoh.net.socket_options import (sendAtOnce);
 from zenoh.protocol.network import (NetworkMessage, qosOfMessage);
 from zenoh.protocol.core import (QOS_BLOCK);
+from zenoh.tls.config import (TlsConfig);
+from zenoh.tls.engine import (TlsEngine);
 from zenoh.transport.link import (Link, LinkConfig, LinkEvent);
 
 pub func nowMs(): int { return monotonicNs() / 1000000; }
@@ -27,6 +31,9 @@ pub const MOST_WAITING: int = 4194304;
 pub class Connection {
     pub let link: Link;
     let _stream: Stream;
+    let _tls: TlsEngine?;
+    # With TLS: what came in, encrypted.
+    let _raw: Buffer;
     # There is something to write, or the end has come.
     let _toWrite: Signal;
     let _written: Signal;
@@ -36,9 +43,12 @@ pub class Connection {
     # Why to close when all is written; -1 for not.
     var _closing: int;
 
-    pub func constructor(stream: Stream, config: LinkConfig, opens: bool) {
+    ## With `tls`, `secure` comes before everything else.
+    pub func constructor(stream: Stream, config: LinkConfig, opens: bool, tls: TlsEngine? = None) {
         self.link = Link(config, opens, nowMs());
         self._stream = stream;
+        self._tls = tls;
+        self._raw = Buffer.allocate(if (tls == None) { 1 } else { 65536 });
         self._toWrite = Signal();
         self._written = Signal();
         self._over = false;
@@ -89,19 +99,116 @@ pub class Connection {
     ## The link may have something to say after it was given something.
     pub func wake(): void { self._toWrite.give(); }
 
+    ## Do the handshake of TLS, if this is a connection with it, before anything else. An exception if it fails, or is not done in
+    ## so many milliseconds.
+    pub async func secure(timeout: int): Task[void] {
+        if (self._tls == None) { return; }
+        let o = Outcome();
+        try {
+            await group {
+                spawn self._shakeInto(o);
+                spawn tooLong(timeout);
+            }
+        } catch (Settled as e) {}
+        if (o.why != "") { throw ZenohError(E_ZENOH_CONNECT, "TLS: " + o.why); }
+        let l = self.link;
+        safe { l.heard(nowMs()); }
+    }
+    async func _shakeInto(o: Outcome): Task[void] {
+        let into = o;
+        # (a task that throws before it has waited for anything does not end the others of its group until they are done)
+        await sleep(Duration.milliseconds(1));
+        try {
+            await self._shake();
+            safe { into.failed(""); }
+        } catch (IoError as e) {
+            safe { into.failed(e.message); }
+        } catch (ZenohError as e) {
+            safe { into.failed(e.message); }
+        }
+        throw Settled();
+    }
+    async func _shake(): Task[void] {
+        let t: TlsEngine = self._tls!;
+        while (true) {
+            # (what is to be said comes first, also when it is why the handshake failed)
+            await self._flush(t);
+            if (t.isEnded()) { throw ZenohError(E_ZENOH_CONNECT, t.failure()); }
+            if (t.isOpen()) { return; }
+            let raw = self._raw;
+            if (await self._stream.read(raw) == 0) { throw ZenohError(E_ZENOH_CONNECT, "the connection was ended in the handshake"); }
+            safe { t.received(raw.filled()); }
+            raw.clear();
+        }
+    }
+    # Write what TLS has for the other side.
+    async func _flush(engine: TlsEngine): Task[void] {
+        let t = engine;
+        while (t.hasOutput()) {
+            let b = outputOf(t);
+            while (b.length() > 0) {
+                let n = await self._stream.write(b.filled());
+                b.discard(n);
+            }
+        }
+    }
+    async func _write(out: Buffer): Task[void] {
+        match self._tls {
+            Some(t) => {
+                if (out.length() > 0) {
+                    safe { if (t.isOpen()) { t.write(out.filled()); } }
+                    out.clear();
+                }
+                await self._flush(t);
+            }
+            None => {
+                while (out.length() > 0) {
+                    let n = await self._stream.write(out.filled());
+                    out.discard(n);
+                }
+            }
+        }
+    }
+
     ## Wait for bytes, and give them to the link. False when nothing more will come.
     pub async func readSome(): Task[bool] {
         let l = self.link;
         if (l.isDown()) { return false; }
         try {
-            let b = l.room();
-            let n = await self._stream.read(b);
-            safe { if (n == 0) { l.lost("the connection was ended by the other side"); } else { l.received(nowMs()); } }
+            match self._tls {
+                Some(t) => { await self._readSecret(t); }
+                None => {
+                    let b = l.room();
+                    let n = await self._stream.read(b);
+                    safe { if (n == 0) { l.lost("the connection was ended by the other side"); } else { l.received(nowMs()); } }
+                }
+            }
         } catch (IoError as e) {
             safe { l.lost("the connection broke: " + e.message); }
         }
         self._toWrite.give();
         return not l.isDown();
+    }
+    async func _readSecret(engine: TlsEngine): Task[void] {
+        let t = engine;
+        let l = self.link;
+        let raw = self._raw;
+        while (t.readableLength() == 0 and not t.isEnded()) {
+            if (await self._stream.read(raw) == 0) {
+                safe { l.lost("the connection was ended by the other side"); }
+                return;
+            }
+            safe { t.received(raw.filled()); }
+            raw.clear();
+            if (t.hasOutput()) { self._toWrite.give(); }
+        }
+        safe {
+            while (t.readableLength() > 0 and not l.isDown()) {
+                t.readInto(l.room());
+                l.received(nowMs());
+            }
+            if (t.isEnded()) { l.lost(if (t.failure() == "") { "the connection was ended by the other side" } else { "TLS: " + t.failure() }); }
+        }
     }
     ## Write what there is until the link is down.
     pub async func writeAll(): Task[void] {
@@ -115,13 +222,17 @@ pub class Connection {
                 var any = true;
                 while (any) {
                     safe { any = l.nextOutput(out, nowMs()); }
-                    while (out.length() > 0) {
-                        let n = await self._stream.write(out.filled());
-                        out.discard(n);
-                    }
+                    await self._write(out);
                     if (any) { self._written.give(); }
                 }
                 if (self._closing >= 0 and more) { self.close(self._closing); }
+            }
+            match self._tls {
+                Some(t) => {
+                    safe { t.close(); }
+                    await self._flush(t);
+                }
+                None => {}
             }
         } catch (IoError as e) {
             safe { l.lost("the connection broke: " + e.message); }
@@ -133,10 +244,7 @@ pub class Connection {
         let l = self.link;
         let out = Buffer.allocate(131072);
         safe { let any = l.nextOutput(out, nowMs()); }
-        while (out.length() > 0) {
-            let n = await self._stream.write(out.filled());
-            out.discard(n);
-        }
+        await self._write(out);
     }
     ## Look at the time until the link is down.
     pub async func watch(): Task[void] {
@@ -176,6 +284,16 @@ class Attempt {
     pub safe modifier func worked(s: Stream): void { self.stream = Some(s); }
     pub safe modifier func failed(why: string): void { self.why = why; }
 }
+safe func outputOf(engine: TlsEngine): Buffer {
+    let t = engine;
+    return t.takeOutput();
+}
+
+class Outcome {
+    pub var why: string;
+    pub func constructor() { self.why = "no answer in time"; }
+    pub safe modifier func failed(why: string): void { self.why = why; }
+}
 async func connectInto(a: Attempt, address: SocketAddr): Task[void] {
     let into = a;
     try {
@@ -191,9 +309,10 @@ async func tooLong(ms: int): Task[void] {
     throw Settled();
 }
 
-## Connect to a locator, in at most so many milliseconds. An exception if that cannot be.
-pub async func dial(locator: string, config: LinkConfig, timeout: int): Task[Connection] {
+## Connect to a locator, in at most so many milliseconds, and as many again for the handshake of TLS. An exception if that cannot be.
+pub async func dial(locator: string, config: LinkConfig, timeout: int, tls: TlsConfig? = None): Task[Connection] {
     let address = addressOf(locator);
+    let engine = tlsTo(locator, tls);
     let a = Attempt();
     try {
         await group {
@@ -204,7 +323,14 @@ pub async func dial(locator: string, config: LinkConfig, timeout: int): Task[Con
     match a.stream {
         Some(s) => {
             sendAtOnce(s);
-            return Connection(s, config, true);
+            let c = Connection(s, config, true, engine);
+            try {
+                await c.secure(timeout);
+            } catch (Exception as e) {
+                c.release();
+                throw e;
+            }
+            return c;
         }
         None => { throw ZenohError(E_ZENOH_CONNECT, a.why); }
     }

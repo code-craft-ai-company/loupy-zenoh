@@ -1,0 +1,727 @@
+@mode(host.dual)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+
+# TLS 1.3 (RFC 8446), both roles, without input or output of its own: bytes go in by `received`, and come out by `takeOutput` (for
+# the other side) and `readInto` (what it sent). The caller has the socket, the clock and the random bytes.
+#
+# A `slice` of a list has to get a name before it is given to a function: without one it is never freed (CLAUDE.md).
+#
+# Certificates of clients are there, on both sides. Not there: TLS 1.2, session tickets, early data, ALPN.
+#
+# The ciphers, the curves, the messages of a client and the check of certificates are the package `loup.crypto`'s.
+
+from io.buffer import (Buffer, BufferView);
+from loup.crypto.curve.x25519 import (x25519, x25519Base);
+from loup.crypto.hash.sha256 import (sha256);
+from loup.crypto.pke.ecdh import (ecdhP256Checked, p256PublicPoint, p256ScalarValid);
+from loup.crypto.tls.error import (TlsError, alertName, ALERT_BAD_CERTIFICATE, ALERT_CLOSE_NOTIFY, ALERT_DECRYPT_ERROR,
+    ALERT_HANDSHAKE_FAILURE, ALERT_ILLEGAL_PARAMETER, ALERT_INTERNAL_ERROR, ALERT_MISSING_EXTENSION, ALERT_PROTOCOL_VERSION,
+    ALERT_RECORD_OVERFLOW, ALERT_UNEXPECTED_MESSAGE, ALERT_USER_CANCELED);
+from loup.crypto.tls.keyschedule import (KeySchedule, TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384,
+    TLS_CHACHA20_POLY1305_SHA256, finishedVerifyData, suiteHash);
+from loup.crypto.tls.messages import (ClientOffer, GROUP_SECP256R1, GROUP_X25519, HS_CERTIFICATE, HS_CERTIFICATE_REQUEST,
+    HS_CERTIFICATE_VERIFY, HS_CLIENT_HELLO, HS_ENCRYPTED_EXTENSIONS, HS_FINISHED, HS_KEY_UPDATE, HS_MESSAGE_HASH,
+    HS_NEW_SESSION_TICKET, HS_SERVER_HELLO, ServerHello, clientHello, readCertificate, readCertificateRequest,
+    readCertificateVerify, readEncryptedExtensions, readKeyUpdate, readNewSessionTicket, readServerHello, retryRandom);
+from loup.crypto.tls.signature import (certificateSchemes, handshakeSchemes, schemeFitsKey, verifyScheme);
+from loup.crypto.tls.wire import (WireReader, constantTimeEqual, decodeError, extension, handshakeMessage, pushAll, readExtensions,
+    sameBytes, textBytes, u16Bytes, u24Bytes, vec16, vec8);
+from loup.crypto.x509.hostname import (parseReferenceId);
+from loup.crypto.x509.parsed import (X509Error, X509Key);
+from loup.crypto.x509.verify import (verifyServerCertificate);
+from zenoh.tls.chain import (verifyWithoutName);
+from zenoh.tls.keys import (SigningKey);
+from zenoh.tls.record import (ALERT, CHANGE_CIPHER, DATA, HANDSHAKE, MOST_PLAIN, MOST_RECORDS, MOST_SECRET, Protection, RECORD_HEAD,
+    intsOf, plainRecord);
+from zenoh.views import (viewOf);
+
+const EXT_SUPPORTED_GROUPS: int = 10;
+const EXT_SIGNATURE_ALGORITHMS: int = 13;
+const EXT_SUPPORTED_VERSIONS: int = 43;
+const EXT_SIGNATURE_ALGORITHMS_CERT: int = 50;
+const EXT_KEY_SHARE: int = 51;
+## The alert for a client that has no certificate where one is asked for.
+pub const ALERT_CERTIFICATE_REQUIRED: int = 116;
+
+# ChaCha20 first: `loup.crypto`'s AES is some sixty times slower, and does not take the same time for all keys.
+let SUITES: list[int] = [TLS_CHACHA20_POLY1305_SHA256, TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384];
+let GROUPS: list[int] = [GROUP_X25519, GROUP_SECP256R1];
+
+## The random bytes that one connection needs.
+pub const TLS_RANDOM_BYTES: int = 160;
+const LONGEST_MESSAGE: int = 65536;
+const MOST_AT_ONCE: int = 65536;
+
+const WAIT_CLIENT_HELLO: int = 1;
+const WAIT_SERVER_HELLO: int = 2;
+const WAIT_EXTENSIONS: int = 3;
+const WAIT_CERTIFICATE_OR_REQUEST: int = 4;
+const WAIT_CERTIFICATE: int = 5;
+const WAIT_VERIFY: int = 6;
+const WAIT_FINISHED: int = 7;
+const OPEN: int = 8;
+const ENDED: int = 9;
+
+## What one side brings to a connection. The certificates are in DER.
+pub class TlsParams {
+    ## Whom to trust: a client the servers, a server the clients.
+    pub let roots: list[list[int]];
+    ## This side's certificate, then those that lead from it to one that the other side trusts. A server has to have one.
+    pub let chain: list[list[int]];
+    pub let key: SigningKey?;
+    ## Server: a client has to have a certificate that `roots` say can be trusted.
+    pub let asksClient: bool;
+    ## Client: the server's certificate has to be for the name in the address.
+    pub let checksName: bool;
+    pub func constructor(roots: list[list[int]], chain: list[list[int]], key: SigningKey?, asksClient: bool = false, checksName: bool = true) {
+        self.roots = roots;
+        self.chain = chain;
+        self.key = key;
+        self.asksClient = asksClient;
+        self.checksName = checksName;
+    }
+}
+
+func unexpected(what: string): TlsError { return TlsError(ALERT_UNEXPECTED_MESSAGE, "unexpected_message", what); }
+func illegal(what: string): TlsError { return TlsError(ALERT_ILLEGAL_PARAMETER, "illegal_parameter", what); }
+
+# `b`, or a larger one with the same in it, that has room for so many bytes more.
+func withRoom(b: Buffer, more: int): Buffer {
+    if (b.capacity() - b.length() >= more) { return b; }
+    var size = b.capacity() * 2;
+    if (size < b.length() + more) { size = b.length() + more; }
+    let out = Buffer.allocate(size);
+    out.append(b.filled());
+    return out;
+}
+func signedContent(byServer: bool, hash: list[int]): list[int] {
+    var out: list[int] = [];
+    for (i in 0..64) { out.push(32); }
+    pushAll(edits: out, textBytes("TLS 1.3, " + (if (byServer) { "server" } else { "client" }) + " CertificateVerify"));
+    out.push(0);
+    pushAll(edits: out, hash);
+    return out;
+}
+safe func u16List(body: list[int], what: string): list[int] {
+    var r = WireReader(body, what);
+    let all = r.takeVec16();
+    r.finish();
+    if (all.length() == 0 or all.length() % 2 != 0) { throw decodeError(what); }
+    var out: list[int] = [];
+    for (i in 0..(all.length() / 2)) { out.push((all[2 * i] << 8) | all[2 * i + 1]); }
+    return out;
+}
+func bodyOf(exts: list[(int, list[int])], kind: int, name: string): list[int] {
+    for (e in exts) { if (e.0 == kind) { return e.1; } }
+    throw TlsError(ALERT_MISSING_EXTENSION, "missing_extension", "the client's hello has no " + name);
+}
+func schemesBody(schemes: list[int]): list[int] {
+    var out: list[int] = [];
+    for (s in schemes) { pushAll(edits: out, u16Bytes(s)); }
+    return vec16(out);
+}
+
+pub class TlsEngine {
+    let _p: TlsParams;
+    let _server: bool;
+    let _name: string;
+    let _now: int;
+    let _helloRandom: list[int];
+    # Secret numbers of this connection: for the two groups, and for a signature.
+    var _x25519: list[int];
+    var _p256: list[int];
+    var _salt: list[int];
+    let _offer: ClientOffer;
+    var _state: int;
+    var _transcript: list[int];
+    var _retried: bool;
+    var _suite: int;
+    var _group: int;
+    var _peerKey: X509Key;
+    # What the server said that it takes when it asked for a certificate; nothing if it did not ask.
+    var _asked: bool;
+    var _askedSchemes: list[int];
+    var _schedule: KeySchedule;
+    var _mine: list[int];
+    var _theirs: list[int];
+    # Server: the client's secret for data, until the handshake is done.
+    var _clientData: list[int];
+    var _reader: Protection;
+    var _writer: Protection;
+    let _input: Buffer;
+    var _messages: list[int];
+    var _updateOwed: bool;
+    var _writeEnded: bool;
+    var _failure: string;
+    var _output: Buffer;
+    var _readable: Buffer;
+
+    ## `server`: this side was called. `name` is the server's, for a client. `now` is YYYYMMDDHHMMSS in UTC. `random` has
+    ## `TLS_RANDOM_BYTES` bytes, which are used for nothing else.
+    pub func constructor(params: TlsParams, server: bool, name: string, now: int, random: list[int]) {
+        if (random.length() != TLS_RANDOM_BYTES) { throw Exception("the wrong number of random bytes"); }
+        var p256 = random.slice(96, 128);
+        while (not p256ScalarValid(p256)) { p256 = sha256(p256); }
+        self._p = params;
+        self._server = server;
+        self._name = name;
+        self._now = now;
+        self._helloRandom = random.slice(0, 32);
+        self._x25519 = random.slice(64, 96);
+        self._salt = random.slice(128, 160);
+        self._p256 = p256;
+        var sni: list[int] = [];
+        if (not server) {
+            try { sni = parseReferenceId(name).dns; } catch (X509Error as e) {
+                if (params.checksName) { throw TlsError(ALERT_INTERNAL_ERROR, e.code, e.message); }
+            }
+        }
+        var keyShares: list[(int, list[int])] = [];
+        if (not server) { keyShares = [(GROUP_X25519, x25519Base(self._x25519))]; }
+        let session = random.slice(32, 64);
+        self._offer = ClientOffer(self._helloRandom, session, SUITES, GROUPS, keyShares, sni, []);
+        self._state = if (server) { WAIT_CLIENT_HELLO } else { WAIT_SERVER_HELLO };
+        self._transcript = [];
+        self._retried = false;
+        self._suite = 0;
+        self._group = 0;
+        self._peerKey = X509Key(0, [], []);
+        self._asked = false;
+        self._askedSchemes = [];
+        self._schedule = KeySchedule(0, []);
+        self._mine = [];
+        self._theirs = [];
+        self._clientData = [];
+        self._reader = Protection(0, []);
+        self._writer = Protection(0, []);
+        # (what is left of it is less than one record)
+        self._input = Buffer.allocate(MOST_AT_ONCE + MOST_SECRET + RECORD_HEAD);
+        self._messages = [];
+        self._updateOwed = false;
+        self._writeEnded = false;
+        self._failure = "";
+        self._output = Buffer.allocate(4096);
+        self._readable = Buffer.allocate(4096);
+        if (not server) {
+            let hello = clientHello(self._offer);
+            self._transcript = hello;
+            let first = plainRecord(HANDSHAKE, 0x0301, hello);
+            self._output.append(first);
+        }
+    }
+
+    ## Whether the other side is verified, and data may go.
+    pub func isOpen(): bool { return self._state == OPEN; }
+    ## Whether nothing more will be read.
+    pub func isEnded(): bool { return self._state == ENDED; }
+    ## Why the connection failed; "" if it did not. It is for this side's log.
+    pub func failure(): string { return self._failure; }
+    pub func suite(): int { return self._suite; }
+    pub func group(): int { return self._group; }
+
+    pub func hasOutput(): bool { return self._output.length() > 0; }
+    ## What is to be sent; it is the caller's.
+    pub safe modifier func takeOutput(): Buffer {
+        let out = self._output;
+        self._output = Buffer.allocate(4096);
+        return out;
+    }
+    ## So many bytes of what the other side sent are there.
+    pub func readableLength(): int { return self._readable.length(); }
+    ## Move as many of them as there is room for.
+    pub safe modifier func readInto(b: Buffer): void {
+        let from_ = self._readable;
+        var n = from_.length();
+        if (n > b._freeLength()) { n = b._freeLength(); }
+        b.append(from_.view(0, n));
+        from_.discard(n);
+    }
+
+    ## Bytes from the other side. After a failure, there is still an alert for it to send.
+    pub safe modifier func received(data: BufferView): void {
+        if (self._state == ENDED) { return; }
+        let input = self._input;
+        try {
+            var at = 0;
+            while (at < data.length() and self._state != ENDED) {
+                var end = at + MOST_AT_ONCE;
+                if (end > data.length()) { end = data.length(); }
+                input.append(data.slice(at, end));
+                at = end;
+                while (self._state != ENDED and self._record()) { continue; }
+            }
+            if (self._updateOwed and self._state == OPEN) { self._updateKey(); }
+        } catch (TlsError as e) {
+            self._fail(e.alert, e.code + ": " + e.message);
+        } catch (Exception as e) {
+            self._fail(ALERT_INTERNAL_ERROR, "a step of the handshake failed");
+        }
+    }
+
+    ## Data for the other side, when `isOpen`.
+    pub safe modifier func write(data: BufferView): void {
+        if (self._state != OPEN or self._writeEnded) { throw Exception("the TLS connection is not open"); }
+        let n = data.length();
+        self._output = withRoom(self._output, n + (n / MOST_PLAIN + 1) * 32);
+        var at = 0;
+        while (at < n) {
+            var end = at + MOST_PLAIN;
+            if (end > n) { end = n; }
+            if (self._writer.records() >= MOST_RECORDS) { self._updateKey(); }
+            let part = data.slice(at, end);
+            self._sealView(DATA, part);
+            at = end;
+        }
+    }
+
+    ## Tell the other side that nothing more comes.
+    pub safe modifier func close(): void {
+        if (self._state == ENDED or self._writeEnded) { return; }
+        self._alert(if (self._state == OPEN) { ALERT_CLOSE_NOTIFY } else { ALERT_USER_CANCELED });
+        self._writeEnded = true;
+    }
+
+    ## Go on with another key for what is sent.
+    pub safe modifier func updateKey(): void { if (self._state == OPEN and not self._writeEnded) { self._updateKey(); } }
+
+    safe modifier func _updateKey(): void {
+        self._updateOwed = false;
+        if (self._writeEnded) { return; }
+        self._seal(HANDSHAKE, handshakeMessage(HS_KEY_UPDATE, [0]));
+        self._writer.update();
+    }
+    safe modifier func _put(b: BufferView): void {
+        self._output = withRoom(self._output, b.length());
+        self._output.append(b);
+    }
+    safe modifier func _seal(kind: int, body: list[int]): void {
+        let b = bytesFromInts(body);
+        let v = viewOf(b);
+        self._sealView(kind, v);
+    }
+    safe modifier func _sealView(kind: int, body: BufferView): void {
+        let boxed = self._writer.seal(kind, body);
+        self._put(boxed);
+    }
+    # A handshake message, which counts for what both sides sign.
+    safe modifier func _say(message: list[int]): void {
+        pushAll(edits: self._transcript, message);
+        var at = 0;
+        while (at < message.length()) {
+            var end = at + MOST_PLAIN;
+            if (end > message.length()) { end = message.length(); }
+            let part = message.slice(at, end);
+            if (self._writer.isActive()) { self._seal(HANDSHAKE, part); } else { self._put(plainRecord(HANDSHAKE, 0x0303, part)); }
+            at = end;
+        }
+    }
+    safe modifier func _alert(alert: int): void {
+        let body = [if (alert == ALERT_CLOSE_NOTIFY or alert == ALERT_USER_CANCELED) { 1 } else { 2 }, alert];
+        if (self._writer.isActive()) { self._seal(ALERT, body); } else { self._put(plainRecord(ALERT, 0x0303, body)); }
+    }
+    safe modifier func _fail(alert: int, why: string): void {
+        if (not self._writeEnded) {
+            try { self._alert(alert); } catch (Exception as e) { self._writeEnded = true; }
+        }
+        self._end(why);
+    }
+    safe modifier func _end(why: string): void {
+        self._state = ENDED;
+        self._writeEnded = true;
+        self._failure = why;
+        self._messages = [];
+        self._forget();
+        self._reader.wipe();
+        self._writer.wipe();
+        let input = self._input;
+        input.clear();
+    }
+    safe modifier func _forget(): void {
+        self._mine = [];
+        self._theirs = [];
+        self._clientData = [];
+        self._transcript = [];
+        self._schedule.wipe();
+        self._x25519 = [];
+        self._salt = [];
+        self._p256 = [];
+    }
+
+    # ── records ──
+
+    # Take one record from what has come in. False if there is none that is whole.
+    safe modifier func _record(): bool {
+        let input = self._input;
+        let have = input.length();
+        if (have == 0) { return false; }
+        let all = input.filled();
+        let kind = all.byteAt(0);
+        # (told by the first byte, so that one that speaks something else is not waited for)
+        if (kind < CHANGE_CIPHER or kind > DATA) { throw unexpected("this is not TLS"); }
+        if (have < RECORD_HEAD) { return false; }
+        let headView = all.slice(0, RECORD_HEAD);
+        let head = headView.toBytes();
+        let length = (head[3] << 8) | head[4];
+        if (length > (if (kind == DATA) { MOST_SECRET } else { MOST_PLAIN })) {
+            throw TlsError(ALERT_RECORD_OVERFLOW, "record_overflow", "a record is too long");
+        }
+        if (have < RECORD_HEAD + length) { return false; }
+        let bodyView = all.slice(RECORD_HEAD, RECORD_HEAD + length);
+        let body = bodyView.toBytes();
+        input.discard(RECORD_HEAD + length);
+
+        if (kind == CHANGE_CIPHER) {
+            if (self._state == OPEN or self._state == WAIT_CLIENT_HELLO and not self._retried or body.length() != 1 or body[0] != 1) {
+                throw unexpected("a change of cipher where there is none");
+            }
+            return true;
+        }
+        if (not self._reader.isActive()) {
+            if (kind == DATA) { throw unexpected("encrypted data before the hellos"); }
+            self._content(kind, viewOf(body));
+            return true;
+        }
+        if (kind != DATA) {
+            # A client that does not like the server's hello says so before it has keys.
+            if (kind == ALERT and self._server and self._state != OPEN) {
+                self._content(kind, viewOf(body));
+                return true;
+            }
+            throw unexpected("a record that is not encrypted");
+        }
+        let opened = self._reader.open(head, body);
+        self._content(opened.kind, opened.content);
+        return true;
+    }
+
+    safe modifier func _content(kind: int, body: BufferView): void {
+        if (kind == HANDSHAKE) {
+            if (body.length() == 0) { throw unexpected("an empty handshake record"); }
+            let more = intsOf(body.toBytes());
+            pushAll(edits: self._messages, more);
+            self._takeMessages();
+            return;
+        }
+        if (self._messages.length() > 0) { throw unexpected("another record inside a handshake message"); }
+        if (kind == DATA) {
+            if (self._state != OPEN) { throw unexpected("data before the end of the handshake"); }
+            self._readable = withRoom(self._readable, body.length());
+            self._readable.append(body);
+            return;
+        }
+        if (kind != ALERT) { throw unexpected("a record of an unknown type"); }
+        if (body.length() != 2) { throw decodeError("alert"); }
+        let alert = body.byteAt(1);
+        if (alert == ALERT_USER_CANCELED) { return; }
+        if (alert == ALERT_CLOSE_NOTIFY and self._state == OPEN) {
+            self._end("");
+            return;
+        }
+        # (an alert gets no answer)
+        self._end("the other side sent the alert " + (if (alert == ALERT_CERTIFICATE_REQUIRED) { "certificate_required" } else { alertName(alert) }));
+    }
+
+    safe modifier func _takeMessages(): void {
+        var at = 0;
+        while (self._state != ENDED and self._messages.length() - at >= 4) {
+            let kind = self._messages[at];
+            self._checkExpected(kind);
+            let length = (self._messages[at + 1] << 16) | (self._messages[at + 2] << 8) | self._messages[at + 3];
+            if (length > LONGEST_MESSAGE) { throw illegal("a handshake message is too long"); }
+            let end = at + 4 + length;
+            if (self._messages.length() < end) { break; }
+            let whole = self._messages.slice(at, end);
+            at = end;
+            if ((kind == HS_CLIENT_HELLO or kind == HS_SERVER_HELLO or kind == HS_FINISHED or kind == HS_KEY_UPDATE) and at != self._messages.length()) {
+                throw unexpected("something after a message that changes the key");
+            }
+            self._message(kind, whole);
+        }
+        if (self._state != ENDED and at > 0) { self._messages = self._messages.slice(at, self._messages.length()); }
+    }
+
+    func _checkExpected(kind: int): void {
+        let s = self._state;
+        let ok = (s == WAIT_CLIENT_HELLO and kind == HS_CLIENT_HELLO) or (s == WAIT_SERVER_HELLO and kind == HS_SERVER_HELLO) or
+            (s == WAIT_EXTENSIONS and kind == HS_ENCRYPTED_EXTENSIONS) or
+            (s == WAIT_CERTIFICATE_OR_REQUEST and (kind == HS_CERTIFICATE or kind == HS_CERTIFICATE_REQUEST)) or
+            (s == WAIT_CERTIFICATE and kind == HS_CERTIFICATE) or (s == WAIT_VERIFY and kind == HS_CERTIFICATE_VERIFY) or
+            (s == WAIT_FINISHED and kind == HS_FINISHED) or
+            (s == OPEN and (kind == HS_KEY_UPDATE or (kind == HS_NEW_SESSION_TICKET and not self._server)));
+        if (not ok) { throw unexpected("the handshake message " + kind.to_string() + " is not what comes next"); }
+    }
+
+    safe modifier func _message(kind: int, whole: list[int]): void {
+        let body = whole.slice(4, whole.length());
+        if (kind == HS_CLIENT_HELLO) {
+            self._clientHello(body, whole);
+        } else if (kind == HS_SERVER_HELLO) {
+            if (self._retried and body.length() >= 34) {
+                let random = body.slice(2, 34);
+                if (sameBytes(random, retryRandom())) { throw unexpected("a second retry"); }
+            }
+            self._serverHello(readServerHello(body, self._offer), whole);
+        } else if (kind == HS_ENCRYPTED_EXTENSIONS) {
+            readEncryptedExtensions(body, self._offer);
+            pushAll(edits: self._transcript, whole);
+            self._state = WAIT_CERTIFICATE_OR_REQUEST;
+        } else if (kind == HS_CERTIFICATE_REQUEST) {
+            readCertificateRequest(body);
+            var r = WireReader(body, "CertificateRequest");
+            r.takeVec8();
+            for (e in readExtensions(r.takeVec16(), "CertificateRequest")) {
+                if (e.0 == EXT_SIGNATURE_ALGORITHMS) { self._askedSchemes = u16List(e.1, "CertificateRequest"); }
+            }
+            self._asked = true;
+            pushAll(edits: self._transcript, whole);
+            self._state = WAIT_CERTIFICATE;
+        } else if (kind == HS_CERTIFICATE) {
+            self._certificate(body);
+            pushAll(edits: self._transcript, whole);
+            self._state = WAIT_VERIFY;
+        } else if (kind == HS_CERTIFICATE_VERIFY) {
+            let signed = readCertificateVerify(body);
+            if (not schemeFitsKey(signed.0, self._peerKey)) { throw illegal("the way of signing does not fit the certificate's key"); }
+            if (not verifyScheme(signed.0, self._peerKey, signedContent(not self._server, self._hash()), signed.1)) {
+                throw TlsError(ALERT_DECRYPT_ERROR, "bad_certificate_verify", "the other side did not prove that the certificate is its own");
+            }
+            pushAll(edits: self._transcript, whole);
+            self._state = WAIT_FINISHED;
+        } else if (kind == HS_FINISHED) {
+            self._finished(body, whole);
+        } else if (kind == HS_NEW_SESSION_TICKET) {
+            readNewSessionTicket(body);
+        } else {
+            let answer = readKeyUpdate(body);
+            self._reader.update();
+            if (answer) { self._updateOwed = true; }
+        }
+    }
+
+    # ── the handshake ──
+
+    func _hash(): list[int] { return suiteHash(self._suite, self._transcript); }
+
+    safe modifier func _certificate(body: list[int]): void {
+        if (self._server and sameBytes(body, [0, 0, 0, 0])) {
+            throw TlsError(ALERT_CERTIFICATE_REQUIRED, "no_certificate", "the client has no certificate");
+        }
+        let chain = readCertificate(body);
+        try {
+            if (self._server or not self._p.checksName) {
+                self._peerKey = verifyWithoutName(chain, self._p.roots, self._server, self._now);
+            } else {
+                self._peerKey = verifyServerCertificate(chain, self._p.roots, self._name, self._now);
+            }
+        } catch (X509Error as e) {
+            throw TlsError(ALERT_BAD_CERTIFICATE, e.code, e.message);
+        }
+    }
+    # This side's certificate and the proof that it is its own.
+    safe modifier func _present(key: SigningKey): void {
+        var entries: list[int] = [];
+        for (der in self._p.chain) {
+            pushAll(edits: entries, u24Bytes(der.length()));
+            pushAll(edits: entries, der);
+            pushAll(edits: entries, [0, 0]);
+        }
+        var body: list[int] = [0];
+        pushAll(edits: body, u24Bytes(entries.length()));
+        pushAll(edits: body, entries);
+        self._say(handshakeMessage(HS_CERTIFICATE, body));
+        var proof = u16Bytes(key.scheme());
+        pushAll(edits: proof, vec16(key.sign(signedContent(self._server, self._hash()), self._salt)));
+        self._say(handshakeMessage(HS_CERTIFICATE_VERIFY, proof));
+    }
+    safe modifier func _sayFinished(): void {
+        self._say(handshakeMessage(HS_FINISHED, finishedVerifyData(self._suite, self._mine, self._hash())));
+    }
+
+    func _shared(group: int, share: list[int]): list[int] {
+        let bad = illegal("the other side's key share is not valid");
+        var secret: list[int] = [];
+        if (group == GROUP_X25519) {
+            if (share.length() != 32) { throw bad; }
+            secret = x25519(self._x25519, share);
+            var any = 0;
+            for (b in secret) { any = any | b; }
+            if (any == 0) { throw bad; }
+            return secret;
+        }
+        try { secret = ecdhP256Checked(self._p256, share); } catch (Exception as e) { throw bad; }
+        if (secret.length() != 32) { throw bad; }
+        return secret;
+    }
+    # The keys of the handshake, after both hellos are in the transcript.
+    safe modifier func _handshakeKeys(secret: list[int]): void {
+        var s = KeySchedule(self._suite, []);
+        s.enterHandshake(secret);
+        let hash = self._hash();
+        let client = s.derive("c hs traffic", hash);
+        let server = s.derive("s hs traffic", hash);
+        s.enterMaster();
+        self._schedule = s;
+        self._mine = if (self._server) { server } else { client };
+        self._theirs = if (self._server) { client } else { server };
+        self._reader = Protection(self._suite, self._theirs);
+        self._writer = Protection(self._suite, self._mine);
+    }
+    # As if the hello and the answer that asks for another were one message (§4.4.1).
+    safe modifier func _shortenTranscript(): void { self._transcript = handshakeMessage(HS_MESSAGE_HASH, self._hash()); }
+
+    # Client.
+    safe modifier func _serverHello(h: ServerHello, whole: list[int]): void {
+        if (self._retried and h.suite != self._suite) { throw illegal("the server changed the cipher after its retry"); }
+        self._suite = h.suite;
+        if (h.isRetry) {
+            self._retried = true;
+            self._shortenTranscript();
+            pushAll(edits: self._transcript, whole);
+            let offer = self._offer;
+            if (h.group != 0) {
+                offer.keyShares = [(h.group, if (h.group == GROUP_X25519) { x25519Base(self._x25519) } else { p256PublicPoint(self._p256) })];
+            }
+            offer.cookie = h.cookie;
+            self._put(plainRecord(CHANGE_CIPHER, 0x0303, [1]));
+            self._say(clientHello(offer));
+            return;
+        }
+        self._group = h.group;
+        pushAll(edits: self._transcript, whole);
+        let secret = self._shared(h.group, h.share);
+        if (not self._retried) { self._put(plainRecord(CHANGE_CIPHER, 0x0303, [1])); }
+        self._handshakeKeys(secret);
+        self._state = WAIT_EXTENSIONS;
+    }
+
+    # Server.
+    safe modifier func _clientHello(body: list[int], whole: list[int]): void {
+        var r = WireReader(body, "ClientHello");
+        r.u16();
+        r.take(32);
+        let session = r.takeVec8();
+        let suites = u16List(vec16(r.takeVec16()), "ClientHello");
+        let compression = r.takeVec8();
+        # (a hello of TLS 1.2 may have no extensions at all)
+        let exts = if (r.remaining() == 0) { readExtensions([], "ClientHello") } else { readExtensions(r.takeVec16(), "ClientHello") };
+        r.finish();
+        if (session.length() > 32) { throw decodeError("ClientHello"); }
+
+        var has13 = false;
+        for (e in exts) {
+            if (e.0 == EXT_SUPPORTED_VERSIONS) {
+                var v = WireReader(e.1, "ClientHello");
+                let versions = v.takeVec8();
+                v.finish();
+                for (i in 0..(versions.length() / 2)) { if (versions[2 * i] == 3 and versions[2 * i + 1] == 4) { has13 = true; } }
+            }
+        }
+        if (not has13) { throw TlsError(ALERT_PROTOCOL_VERSION, "protocol_version", "the client has no TLS 1.3"); }
+        if (not sameBytes(compression, [0])) { throw illegal("the client's hello has a compression"); }
+
+        var suite = 0;
+        for (s in SUITES) { if (suite == 0 and suites.contains(s)) { suite = s; } }
+        if (suite == 0) { throw TlsError(ALERT_HANDSHAKE_FAILURE, "no_cipher", "the client has no cipher that this server has"); }
+        if (self._retried and suite != self._suite) { throw illegal("the client changed its ciphers after the retry"); }
+        self._suite = suite;
+        let key: SigningKey = self._p.key!;
+        if (not u16List(bodyOf(exts, EXT_SIGNATURE_ALGORITHMS, "ways of signing"), "ClientHello").contains(key.scheme())) {
+            throw TlsError(ALERT_HANDSHAKE_FAILURE, "no_signature", "the client cannot check signatures of this server's key");
+        }
+
+        let groups = u16List(bodyOf(exts, EXT_SUPPORTED_GROUPS, "groups"), "ClientHello");
+        var ks = WireReader(bodyOf(exts, EXT_KEY_SHARE, "key share"), "ClientHello");
+        var keyShares = WireReader(ks.takeVec16(), "ClientHello");
+        ks.finish();
+        var group = 0;
+        var share: list[int] = [];
+        while (keyShares.remaining() > 0) {
+            let g = keyShares.u16();
+            let k = keyShares.takeVec16();
+            if (GROUPS.contains(g) and groups.contains(g) and (group == 0 or (g == GROUP_X25519 and group != GROUP_X25519))) {
+                group = g;
+                share = k;
+            }
+        }
+        if (group == 0) {
+            if (self._retried) { throw illegal("the client's second hello does not have the key share that was asked for"); }
+            for (g in GROUPS) { if (group == 0 and groups.contains(g)) { group = g; } }
+            if (group == 0) { throw TlsError(ALERT_HANDSHAKE_FAILURE, "no_group", "the client has no group that this server has"); }
+            self._retried = true;
+            self._group = group;
+            self._transcript = whole;
+            self._shortenTranscript();
+            self._say(self._hello(retryRandom(), session, u16Bytes(group)));
+            self._put(plainRecord(CHANGE_CIPHER, 0x0303, [1]));
+            return;
+        }
+        if (self._retried and group != self._group) { throw illegal("the client's second hello does not have the key share that was asked for"); }
+        self._group = group;
+        pushAll(edits: self._transcript, whole);
+
+        let secret = self._shared(group, share);
+        var mine = u16Bytes(group);
+        pushAll(edits: mine, vec16(if (group == GROUP_X25519) { x25519Base(self._x25519) } else { p256PublicPoint(self._p256) }));
+        self._say(self._hello(self._helloRandom, session, mine));
+        if (not self._retried) { self._put(plainRecord(CHANGE_CIPHER, 0x0303, [1])); }
+        self._handshakeKeys(secret);
+
+        self._say(handshakeMessage(HS_ENCRYPTED_EXTENSIONS, [0, 0]));
+        if (self._p.asksClient) {
+            var asked = extension(EXT_SIGNATURE_ALGORITHMS, schemesBody(handshakeSchemes()));
+            pushAll(edits: asked, extension(EXT_SIGNATURE_ALGORITHMS_CERT, schemesBody(certificateSchemes())));
+            var request: list[int] = [0];
+            pushAll(edits: request, vec16(asked));
+            self._say(handshakeMessage(HS_CERTIFICATE_REQUEST, request));
+        }
+        self._present(key);
+        self._sayFinished();
+        # What the server sends from here on has the keys of the data. It reads with those of the handshake until the client is done.
+        let hash = self._hash();
+        self._mine = self._schedule.derive("s ap traffic", hash);
+        self._writer = Protection(self._suite, self._mine);
+        # (kept until then; what the client signs and says it has finished comes after them)
+        self._clientData = self._schedule.derive("c ap traffic", hash);
+        self._state = if (self._p.asksClient) { WAIT_CERTIFICATE } else { WAIT_FINISHED };
+    }
+    func _hello(random: list[int], session: list[int], keyShare: list[int]): list[int] {
+        var body: list[int] = [3, 3];
+        pushAll(edits: body, random);
+        pushAll(edits: body, vec8(session));
+        pushAll(edits: body, u16Bytes(self._suite));
+        body.push(0);
+        var exts = extension(EXT_SUPPORTED_VERSIONS, [3, 4]);
+        pushAll(edits: exts, extension(EXT_KEY_SHARE, keyShare));
+        pushAll(edits: body, vec16(exts));
+        return handshakeMessage(HS_SERVER_HELLO, body);
+    }
+
+    safe modifier func _finished(body: list[int], whole: list[int]): void {
+        let wanted = finishedVerifyData(self._suite, self._theirs, self._hash());
+        if (body.length() != wanted.length()) { throw decodeError("Finished"); }
+        if (not constantTimeEqual(wanted, body)) {
+            throw TlsError(ALERT_DECRYPT_ERROR, "bad_finished", "the two sides did not see the same handshake");
+        }
+        if (self._server) {
+            self._reader = Protection(self._suite, self._clientData);
+        } else {
+            pushAll(edits: self._transcript, whole);
+            let hash = self._hash();
+            let client = self._schedule.derive("c ap traffic", hash);
+            let server = self._schedule.derive("s ap traffic", hash);
+            if (self._asked) {
+                match self._p.key {
+                    Some(key) => {
+                        if (self._askedSchemes.contains(key.scheme())) { self._present(key); } else { self._say(handshakeMessage(HS_CERTIFICATE, [0, 0, 0, 0])); }
+                    }
+                    None => { self._say(handshakeMessage(HS_CERTIFICATE, [0, 0, 0, 0])); }
+                }
+            }
+            self._sayFinished();
+            self._reader = Protection(self._suite, server);
+            self._writer = Protection(self._suite, client);
+        }
+        self._forget();
+        self._state = OPEN;
+    }
+}

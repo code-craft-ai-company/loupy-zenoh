@@ -4,7 +4,7 @@
 # Ports: commons/zenoh-protocol/src/core/endpoint.rs (partial)
 # Ports: commons/zenoh-protocol/src/core/locator.rs (partial)
 
-# Where a node is reached: `tcp/127.0.0.1:7447`, `tcp/[::1]:7447`.
+# Where a node is reached: `tcp/127.0.0.1:7447`, `tcp/[::1]:7447`, `tls/127.0.0.1:7447`.
 
 from net.addressing import (IpAddr, SocketAddr);
 from zenoh.error import (ZenohError, E_ZENOH_ARGUMENT, E_ZENOH_UNSUPPORTED);
@@ -23,13 +23,21 @@ func portIn(text: string, all: string): int {
     return n;
 }
 
-## The address of a TCP locator. Names other than `localhost` cannot be looked up: Loup's libraries have no DNS client.
+## Whether the locator is of a link with TLS.
+pub func isTls(locator: string): bool { return locator.startsWith("tls/"); }
+## The host in a locator, as it is written there but for brackets: the name that a server's certificate has to be for.
+pub func hostOf(locator: string): string {
+    let host = locator.substring(locator.indexOf("/") + 1, locator.lastIndexOf(":"));
+    return if (host.startsWith("[") and host.endsWith("]")) { host.substring(1, host.length() - 1) } else { host };
+}
+
+## The address of a locator. Names other than `localhost` cannot be looked up: Loup's libraries have no DNS client.
 pub func addressOf(locator: string): SocketAddr {
     let at = locator.indexOf("/");
     if (at < 0) { throw ZenohError(E_ZENOH_ARGUMENT, "'" + locator + "' is no locator, such as tcp/127.0.0.1:7447"); }
     let protocol = locator.substring(0, at);
     let rest = locator.substring(at + 1, locator.length());
-    if (protocol != "tcp") { throw ZenohError(E_ZENOH_UNSUPPORTED, "only tcp locators are supported, not '" + locator + "'"); }
+    if (protocol != "tcp" and protocol != "tls") { throw ZenohError(E_ZENOH_UNSUPPORTED, "only tcp and tls locators are supported, not '" + locator + "'"); }
     if (rest.contains("?") or rest.contains("#")) {
         throw ZenohError(E_ZENOH_UNSUPPORTED, "locators with metadata or configuration are not supported: '" + locator + "'");
     }

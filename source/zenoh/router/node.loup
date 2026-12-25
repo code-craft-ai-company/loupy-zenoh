@@ -13,8 +13,9 @@ from net.tcp import (Endpoint, Listener, ListenOptions, Stream, listenAt);
 from system.time import (monotonicNs, realtimeNs);
 from zenoh.net.connection import (Connection, dial, nowMs);
 from zenoh.net.interfaces import (ownAddresses);
-from zenoh.net.locator import (addressOf);
+from zenoh.net.locator import (addressOf, isTls);
 from zenoh.net.scouting import (answerScouts, scout);
+from zenoh.net.secrets import (authenticatorOf, checkListening, tlsForCaller);
 from zenoh.net.socket_options import (sendAtOnce);
 from zenoh.protocol.core import (CLIENT, PEER, PROTOCOL_VERSION, QOS_BLOCK, ROUTER, ZenohId, roleName);
 from zenoh.protocol.network import (qosOfMessage);
@@ -25,6 +26,8 @@ from zenoh.router.gossip import (Found);
 from zenoh.router.graph import (idIsBefore);
 from zenoh.router.tables import (Tables);
 from zenoh.session.core import (SessionCore);
+from zenoh.tls.config import (TlsConfig);
+from zenoh.transport.auth import (AuthConfig);
 from zenoh.transport.link import (LinkConfig, LinkEvent);
 
 ## Where Zenoh's nodes look for each other.
@@ -49,9 +52,14 @@ pub class NodeConfig {
     pub let scouting: string;
     ## As a peer: connect to the peers and routers that the others tell of, or that are found.
     pub let autoconnect: bool;
+    ## For locators with `tls/`.
+    pub let tls: TlsConfig?;
+    ## Who may connect, and what this node says to others about itself. None: everybody may.
+    pub let auth: AuthConfig?;
     pub func constructor(id: ZenohId, role: int = ROUTER, listen: list[string] = ["tcp/[::]:7447"], connect: list[string] = [],
             lease: int = 10000, maxSessions: int = 1000, acceptTimeout: int = 10000, blockTimeout: int = 4000,
-            autoconnect: bool = true, scouting: string = SCOUTING_ADDRESS) {
+            autoconnect: bool = true, scouting: string = SCOUTING_ADDRESS,
+            tls: TlsConfig? = None, auth: AuthConfig? = None) {
         self.id = id;
         self.role = role;
         self.listen = listen;
@@ -62,6 +70,8 @@ pub class NodeConfig {
         self.blockTimeout = blockTimeout;
         self.autoconnect = autoconnect;
         self.scouting = scouting;
+        self.tls = tls;
+        self.auth = auth;
     }
 }
 
@@ -121,6 +131,8 @@ pub class Node {
     # The locators to connect to for which the first attempt is over.
     let _tried: dict[string, bool];
     let _listeners: list[Listener];
+    # Which of them are for TLS.
+    let _secret: list[bool];
     let _locators: list[string];
     var _stopping: bool;
 
@@ -138,6 +150,7 @@ pub class Node {
         self._trying = {};
         self._scouted = [];
         self._listeners = [];
+        self._secret = [];
         self._locators = [];
         self._stopping = false;
         let t = Tables(config.id, config.role);
@@ -148,10 +161,13 @@ pub class Node {
     ## Listen; `run` accepts the connections. An exception if a locator cannot be listened on.
     pub safe modifier func listen(): void {
         for (locator in self.config.listen) {
+            checkListening(locator, self.config.tls);
             let l = listenOn(locator);
+            let protocol = if (isTls(locator)) { "tls/" } else { "tcp/" };
             self._listeners.push(l);
-            match l.localEndpoint() { Endpoint.Tcp(a) => { self._log("listening on tcp/" + a.toString()); }, _ => {} }
-            for (x in locatorsOf(l)) { self._locators.push(x); }
+            self._secret.push(isTls(locator));
+            match l.localEndpoint() { Endpoint.Tcp(a) => { self._log("listening on " + protocol + a.toString()); }, _ => {} }
+            for (x in locatorsOf(l, protocol)) { self._locators.push(x); }
         }
         let t = self._tables;
         t.setLocators(self._locators);
@@ -162,7 +178,7 @@ pub class Node {
     pub async func run(): Task[void] {
         try {
             await group {
-                for (l in self._listeners) { spawn self._accept(l); }
+                for (i in 0..self._listeners.length()) { spawn self._accept(self._listeners[i], self._secret[i]); }
                 for (locator in self.config.connect) { spawn self._keepConnected(locator); }
                 spawn self._watch();
                 spawn self._untilStopped();
@@ -197,8 +213,8 @@ pub class Node {
 
     # Connect to a node, and serve it until the connection ends. The node that was there, "" for none.
     async func _connectTo(locator: string, timeout: int): Task[string] {
-        let link = LinkConfig(self.config.id, self.config.role, self.config.lease, asks=true);
-        let connection = await dial(locator, link, timeout);
+        let link = LinkConfig(self.config.id, self.config.role, self.config.lease, asks=true, auth=authenticatorOf(self.config.auth));
+        let connection = await dial(locator, link, timeout, self.config.tls);
         let c = Client(connection, true, locator);
         await self._serve(c);
         return c.name;
@@ -301,14 +317,15 @@ pub class Node {
 
     # ---- serving ----
 
-    async func _accept(l: Listener): Task[void] {
+    async func _accept(l: Listener, secret: bool): Task[void] {
         await group {
             while (true) {
                 try {
                     let s = await l.accept();
                     sendAtOnce(s);
-                    let link = LinkConfig(self.config.id, self.config.role, self.config.lease);
-                    spawn self._serve(Client(Connection(s, link, false), false, ""));
+                    let link = LinkConfig(self.config.id, self.config.role, self.config.lease, auth=authenticatorOf(self.config.auth));
+                    let tls = if (secret) { tlsForCaller(self.config.tls) } else { None };
+                    spawn self._serve(Client(Connection(s, link, false, tls), false, ""));
                 } catch (IoError as e) {
                     # (such as too many open files)
                     self._log("cannot accept a connection: " + e.message);
@@ -331,6 +348,18 @@ pub class Node {
     }
 
     async func _serve(c: Client): Task[void] {
+        if (not c.opened) {
+            try {
+                await c.connection.secure(self.config.acceptTimeout);
+            } catch (CancellationError as e) {
+                c.connection.release();
+                throw e;
+            } catch (Exception as e) {
+                self._log("a connection failed: " + e.message);
+                c.connection.release();
+                return;
+            }
+        }
         try {
             await group {
                 spawn self._read(c);
@@ -535,12 +564,12 @@ func listenOn(locator: string): Listener {
     }
 }
 # Where others can reach a listener.
-func locatorsOf(l: Listener): list[string] {
+func locatorsOf(l: Listener, protocol: string): list[string] {
     match l.localEndpoint() {
         Endpoint.Tcp(a) => {
-            if (not a.ip.isUnspecified()) { return ["tcp/" + a.toString()]; }
+            if (not a.ip.isUnspecified()) { return [protocol + a.toString()]; }
             var out: list[string] = [];
-            for (x in ownAddresses(l.osHandle())) { out.push("tcp/" + x + ":" + a.port.to_string()); }
+            for (x in ownAddresses(l.osHandle())) { out.push(protocol + x + ":" + a.port.to_string()); }
             return out;
         }
         _ => { return []; }

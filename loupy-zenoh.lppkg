@@ -16,8 +16,9 @@ parallel = true
 timeout = 120
 
 [dependencies]
+"loup.crypto" = "0.1"
 
 [dev_dependencies]
 
 [permissions]
-grant = ["net", "entropy"]
+grant = ["net", "entropy", "fs"]

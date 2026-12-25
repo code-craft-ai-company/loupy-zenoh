@@ -4,13 +4,14 @@ A port of Eclipse Zenoh 1.10.2 to Loup. `status/current-work.md` says what works
 
 ## Layers (each knows only those above it)
 
-1. `source/zenoh/{error,keyexpr,parameters}.loup`
+1. `source/zenoh/{error,keyexpr,parameters,views}.loup`
 2. `source/zenoh/protocol/`: messages to bytes and back. Pure.
 3. `source/zenoh/transport/`: a link between two nodes: handshake, batches, fragments, sequence numbers, leases. No I/O; time is
-   passed in.
+   passed in. `auth.loup` is Zenoh's authentication. Beside it `source/zenoh/tls/`: TLS 1.3, which knows nothing of Zenoh; no I/O,
+   the time and the random bytes are passed in.
 4. `source/zenoh/session/{names,types,core}.loup` and `source/zenoh/router/{clock,nodes,graph,gossip,tables}.loup`: what a
    session and a router (or a peer) do with messages. No I/O.
-5. `source/zenoh/net/`: tasks, TCP, multicast scouting. `Connection` drives a `Link`.
+5. `source/zenoh/net/`: tasks, TCP, multicast scouting. `Connection` drives a `Link`, through a `TlsEngine` for `tls/`.
 6. `source/zenoh/router/node.loup`: a router, or the inside of a peer: listens, connects, moves messages between `Tables` and
    connections. Then `source/zenoh/session/api.loup` (what programs use) and `source/zenohd/main.loup`.
 
@@ -19,6 +20,7 @@ Layers 1 to 4 are tested in the interpreter (`tests/unit`), the rest natively (`
 ## Commands
 
 `tools/build.sh [name]...`, `tools/test.sh [file]...`, `python3 tests/interop/interop.py [WithLoupsRouter.test_x]...`,
+`python3 tests/interop/security.py [Tls|Auth]...`,
 `python3 tools/gen_module_map.py` after a `# Ports:` line changed.
 
 `tests/vectors/upstream.txt` was written by upstream's codec: `tools/vectors` is the Rust program for it, and for
@@ -40,6 +42,14 @@ Layers 1 to 4 are tested in the interpreter (`tests/unit`), the rest natively (`
 - `let r = if (c) { m } else { .. };`, where `m` is an enum with a class instance in it, never frees `m`, not even when the line is
   not reached. Write it without the `if` around the value. (`test_what_went_through_is_forgotten` watches the router's memory.)
 - `async func(x): Task[void] => f(x)` gives back `f`'s task without waiting for it: write `{ await f(x); }`.
+- Never freed, so that memory grows with the traffic: a `slice` of a list, or a view of a buffer, that has a method called on it, or
+  is given to a function, without having a name first (write `let part = v.slice(0, 5); let b = part.toBytes();`); the bytes that
+  `BufferView.of` is given (use `viewOf` of `views.loup`); what a `var` is set to from a call when it held an instance already
+  (write a function that returns it, and `let`). `test_much` of `tests/interop/security.py` watches the router's memory.
+- A task of a group that throws before it has waited for anything ends the group only when the other tasks are done. Let it wait
+  first, if only for a millisecond (`_shakeInto` in `net/connection.loup`).
+- A `Buffer` does not grow: `append` throws when it is full.
+- A struct cannot have a class instance in a field, not even an optional one.
 - `let l = self._list;` copies the list. Change it in place: `self._list.push(..)`.
 - A parameter cannot be changed: copy a class instance to a local first, or declare the parameter `edits`.
 - `sync.semaphore` and `asm` need `loup-build --runtime libos`; assembly is in Intel syntax there.

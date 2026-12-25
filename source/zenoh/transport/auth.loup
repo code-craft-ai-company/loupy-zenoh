@@ -1,0 +1,334 @@
+@mode(host.dual)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+# Ports: io/zenoh-transport/src/unicast/establishment/ext/auth/mod.rs
+# Ports: io/zenoh-transport/src/unicast/establishment/ext/auth/usrpwd.rs
+# Ports: io/zenoh-transport/src/unicast/establishment/ext/auth/pubkey.rs
+# Ports: commons/zenoh-crypto/src/hmac.rs
+
+# Who may connect: the side that opens a connection proves in the handshake that it knows a user's password, or has a private key.
+# The other side sends a new number each time, so what was overheard once is of no use later. The connection itself is not
+# encrypted by this, and with a password the side that opens it does not learn who the other is: TLS does both.
+
+from loup.crypto.mac.hmac import (hmacSha3_256);
+from loup.crypto.math.modular import (modExp);
+from loup.crypto.math.uint import (bitLength, cmp, fromBytesBE, toBytesBE);
+from loup.crypto.pke.rsa import (rsaPrivateOp);
+from loup.crypto.tls.wire import (constantTimeEqual);
+from zenoh.error import (ZenohError, E_ZENOH_ARGUMENT, E_ZENOH_PROTOCOL);
+from zenoh.protocol.wire import (WireExt, WireReader, WireWriter, extWith, unitExt, z64Ext, zbufExt);
+from zenoh.tls.keys import (RsaPair, asciiInts, pemBlocks, rsaPairOf, rsaPublicOf);
+from zenoh.views import (viewOf);
+
+## The extension of `Init` and `Open` that has all of this in it, and what is in it.
+pub const EXT_AUTH: int = 0x3;
+const WITH_KEY: int = 0x1;
+const WITH_PASSWORD: int = 0x2;
+const UNIT: int = 0;
+const Z64: int = 0x20;
+const ZBUF: int = 0x40;
+## The random bytes that one connection needs.
+pub const AUTH_RANDOM_BYTES: int = 1536;
+
+func wrong(why: string): ZenohError { return ZenohError(E_ZENOH_PROTOCOL, "authentication: " + why); }
+
+## The passwords in a file with lines like `user:password`.
+pub func dictionaryOf(text: string): dict[string, string] {
+    let out: dict[string, string] = {};
+    for (whole in text.split("\n")) {
+        let line = whole.trim();
+        if (line == "") { continue; }
+        let at = line.indexOf(":");
+        if (at < 0) { throw ZenohError(E_ZENOH_ARGUMENT, "a line of the file of passwords is not user:password"); }
+        let user = line.substring(0, at).trim();
+        let password = line.substring(at + 1, line.length()).trim();
+        if (user == "" or password == "") { throw ZenohError(E_ZENOH_ARGUMENT, "a line of the file of passwords has no user or no password"); }
+        out.set(user, password);
+    }
+    return out;
+}
+
+## A public key: the numbers with the highest byte first, and no zeros before it.
+pub class PublicKey {
+    pub let n: list[int];
+    pub let e: list[int];
+    pub func constructor(n: list[int], e: list[int]) {
+        self.n = stripped(n);
+        self.e = stripped(e);
+    }
+    pub func equals(other: PublicKey): bool { return self.n == other.n and self.e == other.e; }
+    ## Whether it can be used: 2048 to 4096 bits, and odd.
+    pub func isSound(): bool {
+        let bits = bitLength(fromBytesBE(self.n));
+        return bits >= 2048 and bits <= 4096 and self.n[self.n.length() - 1] % 2 == 1 and self.e.length() >= 1 and self.e.length() <= 5
+            and self.e[self.e.length() - 1] % 2 == 1 and not (self.e.length() == 1 and self.e[0] < 3);
+    }
+}
+func stripped(b: list[int]): list[int] {
+    var at = 0;
+    while (at < b.length() and b[at] == 0) { at = at + 1; }
+    return b.slice(at, b.length());
+}
+func reversed(b: list[int]): list[int] {
+    var out: list[int] = [];
+    for (i in 0..b.length()) { out.push(b[b.length() - 1 - i]); }
+    return out;
+}
+func intsOf(b: bytes): list[int] {
+    var out: list[int] = [];
+    for (i in 0..b.length()) { out.push(b[i]); }
+    return out;
+}
+
+## What this node proves about itself when it opens a connection, and what it asks of those that open one to it.
+pub class AuthConfig {
+    pub let user: string;
+    pub let password: string;
+    ## The users that may connect, and their passwords.
+    pub let passwords: dict[string, string];
+    pub let key: RsaPair?;
+    ## The keys of those that may connect. This node connects only to nodes with one of them, or to any when there are none.
+    pub let known: list[PublicKey];
+    ## With `user` and `password`, or `passwords`, this node takes part in authentication with passwords: it then lets nobody in
+    ## who is not in `passwords`, and connects to nobody who does not ask for a password. `privateKey` (PEM, RSA) does the same
+    ## with keys; `knownKeys` is PEM text with any number of public ones.
+    pub func constructor(user: string = "", password: string = "", passwords: dict[string, string] = {}, privateKey: string = "",
+            knownKeys: string = "") {
+        if ((user == "") != (password == "")) { throw ZenohError(E_ZENOH_ARGUMENT, "a user needs a password, and a password a user"); }
+        self.user = user;
+        self.password = password;
+        self.passwords = passwords;
+        self.key = if (privateKey == "") { None } else { Some(pairOf(privateKey)) };
+        var known: list[PublicKey] = [];
+        if (knownKeys != "") {
+            for (b in pemBlocks(knownKeys)) {
+                if (b.label != "RSA PUBLIC KEY") { throw ZenohError(E_ZENOH_ARGUMENT, "a known key is to be an RSA PUBLIC KEY, not a " + b.label); }
+                let p = rsaPublicOf(b.der);
+                let k = PublicKey(p[0], p[1]);
+                if (not k.isSound()) { throw ZenohError(E_ZENOH_ARGUMENT, "a known key does not have 2048 to 4096 bits"); }
+                known.push(k);
+            }
+            if (privateKey == "") { throw ZenohError(E_ZENOH_ARGUMENT, "known keys are of no use without a key of this node's own"); }
+        }
+        self.known = known;
+    }
+    pub func hasPasswords(): bool { return self.user != "" or self.passwords.length() > 0; }
+}
+func pairOf(pem: string): RsaPair {
+    for (b in pemBlocks(pem)) {
+        if (b.label == "RSA PRIVATE KEY") {
+            let p = rsaPairOf(b.der);
+            if (not PublicKey(p.n, p.e).isSound()) { throw ZenohError(E_ZENOH_ARGUMENT, "the key for authentication does not have 2048 to 4096 bits"); }
+            return p;
+        }
+    }
+    throw ZenohError(E_ZENOH_ARGUMENT, "the key for authentication is to be an RSA PRIVATE KEY (PKCS #1)");
+}
+
+## One connection's part in it. The functions that take an extension throw when the other side does not pass.
+pub class Authenticator {
+    let _c: AuthConfig;
+    let _random: bytes;
+    var _at: int;
+    # The number that the other side is to use: 8 bytes.
+    let _nonce: list[int];
+    # On the side that opens: the answers to the other's.
+    var _challenge: list[int];
+    var _reply: list[int];
+    ## The user that the other side has proven to be, "" for none.
+    pub var user: string;
+
+    ## `random` has `AUTH_RANDOM_BYTES` bytes, which are used for nothing else.
+    pub func constructor(config: AuthConfig, random: bytes) {
+        if (random.length() != AUTH_RANDOM_BYTES) { throw Exception("the wrong number of random bytes"); }
+        self._c = config;
+        self._random = random;
+        self._at = 16;
+        var nonce: list[int] = [];
+        for (i in 0..8) { nonce.push(random[i]); }
+        self._nonce = nonce;
+        self._challenge = [];
+        self._reply = [];
+        self.user = "";
+    }
+
+    # ---- the side that opens the connection ----
+
+    pub safe func hello(): list[WireExt] {
+        var out: list[WireExt] = [];
+        match self._c.key {
+            Some(k) => {
+                var w = WireWriter(1200);
+                writeKey(edits: w, PublicKey(k.n, k.e));
+                out.push(zbufExt(WITH_KEY, w.toBytes()));
+            }
+            None => {}
+        }
+        if (self._c.user != "") { out.push(unitExt(WITH_PASSWORD)); }
+        return packed(out);
+    }
+    pub safe modifier func helloAnswered(exts: list[WireExt]): void {
+        let inner = unpacked(exts);
+        match self._c.key {
+            Some(k) => {
+                let r = readerOf(inner, WITH_KEY, "the other side does not take part in authentication with keys");
+                let theirs = readKey(edits: r);
+                if (self._c.known.length() > 0 and not isKnown(self._c.known, theirs)) { throw wrong("the other side's key is not known"); }
+                if (not theirs.isSound()) { throw wrong("the other side's key cannot be used"); }
+                let number = decrypted(k, intsOf(r.sized()));
+                self._reply = self._encrypted(theirs, number);
+            }
+            None => {}
+        }
+        if (self._c.user != "") {
+            match extWith(inner, WITH_PASSWORD | Z64) {
+                Some(x) => {
+                    var number: list[int] = [];
+                    for (i in 0..8) { number.push((x.value >> (8 * i)) & 255); }
+                    self._challenge = number;
+                }
+                None => { throw wrong("the other side does not ask for a password"); }
+            }
+        }
+    }
+    pub safe func proof(): list[WireExt] {
+        var out: list[WireExt] = [];
+        if (self._c.key != None) {
+            var w = WireWriter(600);
+            w.sized(bytesFromInts(self._reply));
+            out.push(zbufExt(WITH_KEY, w.toBytes()));
+        }
+        if (self._c.user != "") {
+            var w = WireWriter(256);
+            w.text(self._c.user);
+            w.sized(bytesFromInts(hmacSha3_256(self._challenge, asciiInts(self._c.password))));
+            out.push(zbufExt(WITH_PASSWORD, w.toBytes()));
+        }
+        return packed(out);
+    }
+    pub func proofAnswered(exts: list[WireExt]): void {
+        let inner = unpacked(exts);
+        if (self._c.key != None and extWith(inner, WITH_KEY) == None or self._c.user != "" and extWith(inner, WITH_PASSWORD) == None) {
+            throw wrong("the other side has not checked who this is");
+        }
+    }
+
+    # ---- the side that was called ----
+
+    ## What the other side says first, and the answer.
+    pub safe modifier func greeted(exts: list[WireExt]): list[WireExt] {
+        let inner = unpacked(exts);
+        var out: list[WireExt] = [];
+        match self._c.key {
+            Some(k) => {
+                let r = readerOf(inner, WITH_KEY, "the other side has no key");
+                let theirs = readKey(edits: r);
+                if (not isKnown(self._c.known, theirs)) { throw wrong("the other side's key is not known"); }
+                var w = WireWriter(1800);
+                writeKey(edits: w, PublicKey(k.n, k.e));
+                w.sized(bytesFromInts(self._encrypted(theirs, self._nonce)));
+                out.push(zbufExt(WITH_KEY, w.toBytes()));
+            }
+            None => {}
+        }
+        if (self._c.hasPasswords()) {
+            if (extWith(inner, WITH_PASSWORD) == None) { throw wrong("the other side has no password"); }
+            var value = 0;
+            for (i in 0..8) { value = value | (self._passwordNonce(i) << (8 * i)); }
+            out.push(z64Ext(WITH_PASSWORD, value));
+        }
+        return packed(out);
+    }
+    ## The other side's proof, and that it was accepted.
+    pub safe modifier func proven(exts: list[WireExt]): list[WireExt] {
+        let inner = unpacked(exts);
+        var out: list[WireExt] = [];
+        match self._c.key {
+            Some(k) => {
+                let r = readerOf(inner, WITH_KEY, "the other side has not proven to have its key");
+                if (not constantTimeEqual(self._nonce, decrypted(k, intsOf(r.sized())))) { throw wrong("the other side does not have its key"); }
+                out.push(unitExt(WITH_KEY));
+            }
+            None => {}
+        }
+        if (self._c.hasPasswords()) {
+            let r = readerOf(inner, WITH_PASSWORD, "the other side has sent no password");
+            let user = r.text();
+            let proof = intsOf(r.sized());
+            var nonce: list[int] = [];
+            for (i in 0..8) { nonce.push(self._passwordNonce(i)); }
+            let known = self._c.passwords.contains(user);
+            # (as much work for a user that is not there)
+            let password = match self._c.passwords.get(user) { Some(p) => p, None => "-" };
+            let same = constantTimeEqual(hmacSha3_256(nonce, asciiInts(password)), proof);
+            if (not (known and same)) { throw wrong("no such user, or not the user's password"); }
+            self.user = user;
+            out.push(unitExt(WITH_PASSWORD));
+        }
+        return packed(out);
+    }
+
+    # (not the number that goes out encrypted for the key)
+    func _passwordNonce(i: int): int { return self._random[8 + i]; }
+
+    # PKCS #1 v1.5, which pads with random bytes that are not 0.
+    safe modifier func _encrypted(to: PublicKey, data: list[int]): list[int] {
+        let size = to.n.length();
+        if (data.length() > size - 11) { throw wrong("a number that is too long for the key"); }
+        var block: list[int] = [0, 2];
+        while (block.length() < size - data.length() - 1) {
+            if (self._at >= self._random.length()) { throw Exception("too few random bytes"); }
+            if (self._random[self._at] != 0) { block.push(self._random[self._at]); }
+            self._at = self._at + 1;
+        }
+        block.push(0);
+        for (b in data) { block.push(b); }
+        return toBytesBE(modExp(fromBytesBE(block), fromBytesBE(to.e), fromBytesBE(to.n)), size);
+    }
+}
+
+func decrypted(k: RsaPair, data: list[int]): list[int] {
+    let n = stripped(k.n);
+    if (data.length() != n.length() or cmp(fromBytesBE(data), fromBytesBE(n)) >= 0) { throw wrong("a number that is not encrypted for this key"); }
+    let block = rsaPrivateOp(data, k.secret);
+    var at = 2;
+    while (at < block.length() and block[at] != 0) { at = at + 1; }
+    # (the same answer whatever is wrong)
+    if (block[0] != 0 or block[1] != 2 or at < 10 or at >= block.length()) { return []; }
+    return block.slice(at + 1, block.length());
+}
+func isKnown(all: list[PublicKey], k: PublicKey): bool {
+    for (x in all) { if (x.equals(k)) { return true; } }
+    return false;
+}
+safe func writeKey(edits w: WireWriter, k: PublicKey): void {
+    w.sized(bytesFromInts(reversed(k.n)));
+    w.sized(bytesFromInts(reversed(k.e)));
+}
+safe func readKey(edits r: WireReader): PublicKey {
+    let n = reversed(intsOf(r.sized()));
+    return PublicKey(n, reversed(intsOf(r.sized())));
+}
+safe func packed(inner: list[WireExt]): list[WireExt] {
+    if (inner.length() == 0) { return []; }
+    var w = WireWriter(2048);
+    w.exts(inner);
+    return [zbufExt(EXT_AUTH, w.toBytes())];
+}
+func unpacked(exts: list[WireExt]): list[WireExt] {
+    match extWith(exts, EXT_AUTH | ZBUF) {
+        Some(x) => {
+            let r = WireReader(viewOf(x.data));
+            # (it has at least one, and the first one's header is the first byte)
+            if (x.data.length() == 0) { return []; }
+            safe { return r.exts(128); }
+        }
+        None => { return []; }
+    }
+}
+func readerOf(inner: list[WireExt], what: int, missing: string): WireReader {
+    match extWith(inner, what | ZBUF) {
+        Some(x) => { return WireReader(viewOf(x.data)); }
+        None => { throw wrong(missing); }
+    }
+}

@@ -1,0 +1,56 @@
+@mode(host.native)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+
+# The options of the router and the examples for TLS and authentication. All of them name files: a password that stands in a
+# command line can be read by every user of the machine.
+
+from zenoh.error import (ZenohError, E_ZENOH_ARGUMENT);
+from zenoh.tls.config import (TlsConfig);
+from zenoh.transport.auth import (AuthConfig, dictionaryOf);
+
+let OPTIONS: list[string] = ["tls-ca", "tls-cert", "tls-key", "tls-connect-cert", "tls-connect-key", "tls-mutual",
+    "tls-any-name", "user", "password-file", "passwords", "private-key", "known-keys"];
+
+pub class SecurityFiles {
+    let _given: dict[string, string];
+    pub func constructor() { self._given = {}; }
+
+    ## Whether `name` is one of these options that has a value after it.
+    pub func takesValue(name: string): bool { return OPTIONS.contains(name) and name != "tls-mutual" and name != "tls-any-name"; }
+    ## Whether `name` is one of these options that stands alone.
+    pub func isSwitch(name: string): bool { return name == "tls-mutual" or name == "tls-any-name"; }
+    pub safe modifier func give(name: string, value: string): void { self._given.set(name, value); }
+
+    # The text of the file that an option names, "" without the option.
+    func _text(name: string): string {
+        match self._given.get(name) {
+            Some(path) => {
+                var text = "";
+                try { text = runtime.fs().readText(path); } catch (Exception as e) {
+                    throw ZenohError(E_ZENOH_ARGUMENT, name + ": cannot read '" + path + "': " + e.message);
+                }
+                if (text.trim() == "") { throw ZenohError(E_ZENOH_ARGUMENT, name + ": '" + path + "' is empty"); }
+                return text;
+            }
+            None => { return ""; }
+        }
+    }
+    ## None if there is no option for it. Needs the `fs` capability.
+    pub func tls(): TlsConfig? {
+        var any = false;
+        for (k in self._given.keys()) { if (k.startsWith("tls-")) { any = true; } }
+        if (not any) { return None; }
+        return Some(TlsConfig(roots=self._text("tls-ca"), certificate=self._text("tls-cert"), key=self._text("tls-key"),
+            connectCertificate=self._text("tls-connect-cert"), connectKey=self._text("tls-connect-key"),
+            mutual=self._given.contains("tls-mutual"), checksName=not self._given.contains("tls-any-name")));
+    }
+    ## None if there is no option for it. Needs the `fs` capability.
+    pub func auth(): AuthConfig? {
+        var any = false;
+        for (k in self._given.keys()) { if (not k.startsWith("tls-")) { any = true; } }
+        if (not any) { return None; }
+        let user = match self._given.get("user") { Some(u) => u, None => "" };
+        return Some(AuthConfig(user=user, password=self._text("password-file").trim(), passwords=dictionaryOf(self._text("passwords")),
+            privateKey=self._text("private-key"), knownKeys=self._text("known-keys")));
+    }
+}

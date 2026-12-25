@@ -22,7 +22,9 @@ from zenoh.protocol.transport import (Close, DEFAULT_BATCH, DEFAULT_RESOLUTION, 
     Open, TransportMessage, CLOSE_CONNECTION_TO_SELF, CLOSE_EXPIRED, CLOSE_GENERIC, CLOSE_INVALID, CLOSE_UNSUPPORTED,
     closeReason, readTransport, writeTransport);
 from zenoh.protocol.wire import (WireExt, WireReader, WireWriter, extWith, unitExt, z64Ext);
+from zenoh.transport.auth import (Authenticator);
 from zenoh.transport.outbox import (Outbox);
+from zenoh.views import (viewOf);
 
 pub class LinkConfig {
     pub let id: ZenohId;
@@ -35,8 +37,10 @@ pub class LinkConfig {
     pub let maxMessage: int;
     ## On the side that opens the connection: when it is known who the other side is, wait for `proceed`.
     pub let asks: bool;
+    ## For this one link only: it proves who this side is, and checks who the other is.
+    pub let auth: Authenticator?;
     pub func constructor(id: ZenohId, role: int, lease: int = 10000, batch: int = DEFAULT_BATCH, maxMessage: int = 1073741824,
-            asks: bool = false) {
+            asks: bool = false, auth: Authenticator? = None) {
         if (batch < 128 or batch > DEFAULT_BATCH) { throw ZenohError(E_ZENOH_CONNECT, "a batch has 128 to 65535 bytes"); }
         self.id = id;
         self.role = role;
@@ -44,6 +48,7 @@ pub class LinkConfig {
         self.batch = batch;
         self.maxMessage = maxMessage;
         self.asks = asks;
+        self.auth = auth;
     }
 }
 
@@ -148,6 +153,8 @@ pub class Link {
     var _qos: bool;
     var _patch: int;
     var _cookie: bytes;
+    # What says to the other side that its proof was accepted.
+    var _proven: list[WireExt];
     # Of the other side: how long it may be silent, and when it last was heard.
     var _peerLease: int;
     var _heard: int;
@@ -171,6 +178,7 @@ pub class Link {
         self._qos = false;
         self._patch = 0;
         self._cookie = b"";
+        self._proven = [];
         self._peerLease = config.lease;
         self._heard = now;
         self._sent = now;
@@ -180,8 +188,10 @@ pub class Link {
         self._incoming = [];
         self._events = [];
         if (opens) {
-            let i = Init(false, PROTOCOL_VERSION, config.role, config.id, DEFAULT_RESOLUTION, config.batch, b"",
-                [unitExt(INIT_QOS), z64Ext(7, 1)]);
+            var exts: list[WireExt] = [unitExt(INIT_QOS)];
+            match config.auth { Some(a) => { for (x in a.hello()) { exts.push(x); } }, None => {} }
+            exts.push(z64Ext(7, 1));
+            let i = Init(false, PROTOCOL_VERSION, config.role, config.id, DEFAULT_RESOLUTION, config.batch, b"", exts);
             var w = WireWriter(64);
             writeTransport(edits: w, TransportMessage.Greeting(i));
             self._first.push(w);
@@ -384,6 +394,18 @@ pub class Link {
         self._qos = hasQos;
         self._patch = if (theirPatch >= 1) { 1 } else { 0 };
         self._state = WAITS_OPEN;
+        var proof: list[WireExt] = [];
+        match self._config.auth {
+            Some(a) => {
+                try {
+                    if (self._opens) { a.helloAnswered(i.exts); } else { proof = a.greeted(i.exts); }
+                } catch (ZenohError as e) {
+                    self._refuse(CLOSE_GENERIC, e.message);
+                    return;
+                }
+            }
+            None => {}
+        }
         if (self._opens) {
             self._cookie = i.cookie;
             if (self._config.asks) { self._events.push(LinkEvent.Met(i.id, i.role)); } else { self.proceed(); }
@@ -394,6 +416,7 @@ pub class Link {
         self._cookie = self._config.id.data;
         var exts: list[WireExt] = [];
         if (hasQos) { exts.push(unitExt(INIT_QOS)); }
+        for (x in proof) { exts.push(x); }
         if (self._patch >= 1) { exts.push(z64Ext(7, 1)); }
         let ack = Init(true, PROTOCOL_VERSION, self._config.role, self._config.id, resolution, self._batch, self._cookie, exts);
         self._putFirst(TransportMessage.Greeting(ack));
@@ -402,6 +425,17 @@ pub class Link {
     safe modifier func _opened(o: Open): void {
         if (self._state != WAITS_OPEN or o.isAck != self._opens) { throw ZenohError(E_ZENOH_PROTOCOL, "an opening out of turn"); }
         if (not self._opens and o.cookie != self._cookie) { throw ZenohError(E_ZENOH_PROTOCOL, "the cookie is another one"); }
+        match self._config.auth {
+            Some(a) => {
+                try {
+                    if (self._opens) { a.proofAnswered(o.exts); } else { self._proven = a.proven(o.exts); }
+                } catch (ZenohError as e) {
+                    self._refuse(CLOSE_GENERIC, e.message);
+                    return;
+                }
+            }
+            None => {}
+        }
         let peer: ZenohId = self._peer!;
         let first = firstNumberOf(self._config.id, peer, self._mask);
         if (o.firstNumber > self._mask) { throw ZenohError(E_ZENOH_PROTOCOL, "a first number above the agreed resolution"); }
@@ -417,7 +451,8 @@ pub class Link {
     pub safe modifier func proceed(): void {
         if (self._state != WAITS_OPEN or not self._opens) { return; }
         let first = firstNumberOf(self._config.id, self._peer!, self._mask);
-        self._putFirst(TransportMessage.Opening(Open(false, self._config.lease, first, self._cookie, [])));
+        self._putFirst(TransportMessage.Opening(Open(false, self._config.lease, first, self._cookie,
+            match self._config.auth { Some(a) => a.proof(), None => [] })));
     }
     ## After `Up`, on the side that did not open the connection: let the other side in. Or `close` the link: the other side,
     ## which was told nothing yet, then knows that it was refused.
@@ -425,7 +460,7 @@ pub class Link {
         if (self._state != WAITS_ACCEPT) { return; }
         self._state = IS_UP;
         let first = firstNumberOf(self._config.id, self._peer!, self._mask);
-        self._putFirst(TransportMessage.Opening(Open(true, self._config.lease, first, b"", [])));
+        self._putFirst(TransportMessage.Opening(Open(true, self._config.lease, first, b"", self._proven)));
     }
 }
 
@@ -437,6 +472,6 @@ func copyOf(v: BufferView): BufferView {
 
 func framed(w: WireWriter, into: Buffer): void {
     let n = w.length();
-    into.append(BufferView.of(bytesFromInts([n & 255, n >> 8])));
+    into.append(viewOf(bytesFromInts([n & 255, n >> 8])));
     into.append(w.view());
 }

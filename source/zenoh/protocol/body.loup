@@ -21,6 +21,7 @@ from zenoh.error import (ZenohError, E_ZENOH_PROTOCOL);
 from zenoh.protocol.core import (Encoding, Timestamp, ZenohId, readEncoding, readTimestamp, writeEncoding, writeIdWith,
     writeTimestamp);
 from zenoh.protocol.wire import (NOTHING, WireExt, WireReader, WireWriter, extWith, moreFlag, unknownExts, zbufExt);
+from zenoh.views import (viewOf);
 
 const PUT: int = 1;
 const DEL: int = 2;
@@ -61,7 +62,7 @@ safe func sourceExt(s: SourceInfo): WireExt {
 safe func sourceIn(exts: list[WireExt]): SourceInfo? {
     match extWith(exts, SOURCE) {
         Some(x) => {
-            var r = WireReader(BufferView.of(x.data));
+            var r = WireReader(viewOf(x.data));
             let id = ZenohId(r.raw((r.u8() >> 4) + 1));
             let entity = r.zint();
             let number = r.zint();
@@ -217,7 +218,7 @@ pub safe func readQuery(edits r: WireReader): QueryBody {
     var value: Value? = None;
     match extWith(exts, QUERY_BODY) {
         Some(x) => {
-            var b = WireReader(BufferView.of(x.data));
+            var b = WireReader(viewOf(x.data));
             let e = readEncoding(edits: b);
             value = Some(Value(e, b.rest()));
         }

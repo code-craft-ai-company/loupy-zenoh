@@ -9,6 +9,7 @@ from zenoh.error import (ZenohError);
 from zenoh.net.node_id import (randomId);
 from zenoh.protocol.core import (ZenohId);
 from zenoh.net.connection import (Connection);
+from zenoh.session.security_files import (SecurityFiles);
 from zenoh.router.node import (Node, NodeConfig, SCOUTING_ADDRESS);
 
 const USAGE: string = "usage: zenohd [-l|--listen <locator>]... [-e|--connect <locator>]... [-i|--id <hexadecimal id>]\n"
@@ -16,7 +17,17 @@ const USAGE: string = "usage: zenohd [-l|--listen <locator>]... [-e|--connect <l
     + "  -e  another router to connect to, and again when the connection is lost; it can be said several times\n"
     + "  --no-multicast-scouting  do not answer peers and clients that look for routers on the local network\n"
     + "  --scouting <address>     where they look, 224.0.0.224:7446 if not said\n"
-    + "  -i  the router's id, a new one if not said";
+    + "  -i  the router's id, a new one if not said\n"
+    + "for locators that begin with tls/ (all files are PEM):\n"
+    + "  --tls-ca <file>          the certificates of the CAs that are trusted\n"
+    + "  --tls-cert <file>, --tls-key <file>    the router's certificate and its key\n"
+    + "  --tls-mutual             who connects must have a certificate too\n"
+    + "  --tls-connect-cert <file>, --tls-connect-key <file>    for connecting to others, if not the same\n"
+    + "  --tls-any-name           do not compare the names in the certificates of others with their addresses\n"
+    + "who may connect (everybody, if none of these is said):\n"
+    + "  --passwords <file>       users who may, one to a line, as user:password\n"
+    + "  --private-key <file>, --known-keys <file>    the router's RSA key, and the public keys of those who may\n"
+    + "  --user <name>, --password-file <file>        who this router is to those that it connects to";
 
 async func noRoom(c: Connection): Task[void] {}
 
@@ -26,6 +37,7 @@ async func main(): Task[void] {
     var connect: list[string] = [];
     var scouting = SCOUTING_ADDRESS;
     var id = "";
+    let files = SecurityFiles();
     var i = 0;
     while (i < given.length()) {
         let a = given[i];
@@ -33,6 +45,11 @@ async func main(): Task[void] {
             listen.push(given[i + 1]);
         } else if ((a == "-e" or a == "--connect") and i + 1 < given.length()) {
             connect.push(given[i + 1]);
+        } else if (a.startsWith("--") and files.takesValue(a.substring(2, a.length())) and i + 1 < given.length()) {
+            safe { files.give(a.substring(2, a.length()), given[i + 1]); }
+        } else if (a.startsWith("--") and files.isSwitch(a.substring(2, a.length()))) {
+            safe { files.give(a.substring(2, a.length()), ""); }
+            i = i - 1;
         } else if (a == "--scouting" and i + 1 < given.length()) {
             scouting = given[i + 1];
         } else if (a == "--no-multicast-scouting") {
@@ -50,7 +67,8 @@ async func main(): Task[void] {
     try {
         let own = if (id == "") { randomId() } else { ZenohId.parse(id) };
         println("zenohd " + own.text());
-        let router = Node(NodeConfig(id=own, listen=listen, connect=connect, scouting=scouting), func(line: string): void { println(line); }, None,
+        let router = Node(NodeConfig(id=own, listen=listen, connect=connect, scouting=scouting,
+            tls=files.tls(), auth=files.auth()), func(line: string): void { println(line); }, None,
             func(): void {}, noRoom);
         safe { router.listen(); }
         await router.run();

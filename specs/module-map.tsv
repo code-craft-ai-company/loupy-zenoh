@@ -5,6 +5,7 @@ source/zenoh/keyexpr.loup	commons/zenoh-keyexpr/src/key_expr/include.rs	all
 source/zenoh/keyexpr.loup	commons/zenoh-keyexpr/src/key_expr/intersect/mod.rs	all
 source/zenoh/keyexpr.loup	commons/zenoh-keyexpr/src/key_expr/intersect/classical.rs	all
 source/zenoh/net/connection.loup	io/zenoh-links/zenoh-link-tcp/src/unicast.rs	partial
+source/zenoh/net/connection.loup	io/zenoh-links/zenoh-link-tls/src/unicast.rs	partial
 source/zenoh/net/connection.loup	io/zenoh-transport/src/unicast/universal/link.rs	partial
 source/zenoh/net/datagrams.loup	zenoh/src/net/runtime/orchestrator.rs	partial
 source/zenoh/net/interfaces.loup	commons/zenoh-util/src/net/mod.rs	partial
@@ -109,6 +110,12 @@ source/zenoh/session/names.loup	zenoh/src/net/routing/dispatcher/resource.rs	par
 source/zenoh/session/types.loup	zenoh/src/api/sample.rs	partial
 source/zenoh/session/types.loup	zenoh/src/api/query.rs	partial
 source/zenoh/session/types.loup	zenoh/src/api/queryable.rs	partial
+source/zenoh/tls/chain.loup	io/zenoh-link-commons/src/tls.rs	partial
+source/zenoh/tls/config.loup	io/zenoh-links/zenoh-link-tls/src/utils.rs	partial
+source/zenoh/transport/auth.loup	io/zenoh-transport/src/unicast/establishment/ext/auth/mod.rs	all
+source/zenoh/transport/auth.loup	io/zenoh-transport/src/unicast/establishment/ext/auth/usrpwd.rs	all
+source/zenoh/transport/auth.loup	io/zenoh-transport/src/unicast/establishment/ext/auth/pubkey.rs	all
+source/zenoh/transport/auth.loup	commons/zenoh-crypto/src/hmac.rs	all
 source/zenoh/transport/link.loup	io/zenoh-transport/src/unicast/establishment/open.rs	partial
 source/zenoh/transport/link.loup	io/zenoh-transport/src/unicast/establishment/accept.rs	partial
 source/zenoh/transport/link.loup	io/zenoh-transport/src/unicast/establishment/ext/qos.rs	partial
