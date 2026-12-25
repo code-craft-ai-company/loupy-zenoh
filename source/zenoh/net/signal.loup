@@ -47,15 +47,18 @@ pub class Inbox[T] {
     }
     pub safe modifier func takeNow(): T? {
         if (self._from >= self._items.length()) { return None; }
-        let x: T = self._items[self._from];
+        # Not `let x: T = self._items[..]` here: in a generic class, compiled by Loup 1.36, that is not counted as a use of
+        # the item, and it would be freed with the old list.
+        let taken: T? = self._first();
         self._from = self._from + 1;
         if (self._from >= 256 or self._from == self._items.length()) {
             self._items = self._items.slice(self._from, self._items.length());
             self._from = 0;
         }
         if (not self.isFull()) { self._emptied.give(); }
-        return Some(x);
+        return taken;
     }
+    func _first(): T? { return Some(self._items[self._from]); }
     ## Wait until there is something, or until there will be nothing more.
     pub async func waitFilled(): Task[void] {
         while (self.length() == 0 and not self._closed) { await self._filled.wait(); }
