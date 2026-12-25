@@ -1,0 +1,23 @@
+name = "loupy-zenoh"
+version = "0.1.0"
+loup = "1.20.0"
+authors = []
+
+[build]
+entry = "source/zenohd/main.loup"
+delivery = "native"
+profile = "release"
+strict_deps = false
+separate = false
+
+[test]
+pattern = "tests/unit/**/*_test.lpscr"
+parallel = true
+timeout = 120
+
+[dependencies]
+
+[dev_dependencies]
+
+[permissions]
+grant = ["net", "entropy"]

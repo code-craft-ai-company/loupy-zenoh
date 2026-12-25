@@ -1,0 +1,48 @@
+@mode(host.scripted)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+
+# Random messages that upstream's own codec wrote (tests/vectors/): each is read, written again, and must be the same bytes.
+
+from debug.assert import (expect, expectEq);
+from io.fs import (readText);
+from system.text import (fromHex, toHex);
+from zenoh.protocol.network import (readNetwork, writeNetwork);
+from zenoh.protocol.scouting import (readScouting, writeScouting);
+from zenoh.protocol.transport import (readTransport, writeTransport);
+from zenoh.protocol.wire import (WireReader, WireWriter);
+
+safe func again(kind: string, hex: string): string {
+    let data: bytes = fromHex(hex).unwrap();
+    var r = WireReader(data);
+    var w = WireWriter(64);
+    if (kind == "N") {
+        let m = readNetwork(edits: r);
+        writeNetwork(edits: w, m);
+    } else if (kind == "T") {
+        let m = readTransport(edits: r);
+        writeTransport(edits: w, m);
+    } else {
+        let m = readScouting(edits: r);
+        writeScouting(edits: w, m);
+    }
+    if (r.remaining() > 0) { return "left: " + r.remaining().to_string(); }
+    return toHex(w.toBytes());
+}
+
+func checkAll(kind: string, atLeast: int) {
+    var n = 0;
+    for (line in readText("tests/vectors/upstream.txt").split("\n")) {
+        if (line.startsWith(kind + " ")) {
+            let hex = line.substring(2, line.length());
+            var got = "";
+            try { got = again(kind, hex); } catch (Exception as e) { got = e.message; }
+            expectEq(got, hex, "message " + n.to_string());
+            n = n + 1;
+        }
+    }
+    expect(n >= atLeast, "there are messages");
+}
+
+func test_network_messages() { checkAll("N", 400); }
+func test_transport_messages() { checkAll("T", 100); }
+func test_scouting_messages() { checkAll("S", 50); }

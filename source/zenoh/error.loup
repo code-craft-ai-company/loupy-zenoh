@@ -1,0 +1,32 @@
+@mode(host.dual)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+
+# What this library throws. Every message starts with its code.
+
+## An argument that cannot be used, such as a locator that is not one.
+pub let E_ZENOH_ARGUMENT: string = "E_ZENOH_ARGUMENT";
+## A key expression that is not valid, or not canonical.
+pub let E_ZENOH_KEYEXPR: string = "E_ZENOH_KEYEXPR";
+## Bytes that are not the Zenoh protocol.
+pub let E_ZENOH_PROTOCOL: string = "E_ZENOH_PROTOCOL";
+## No connection could be opened, or the other side did not accept it.
+pub let E_ZENOH_CONNECT: string = "E_ZENOH_CONNECT";
+## The session is closed.
+pub let E_ZENOH_CLOSED: string = "E_ZENOH_CLOSED";
+## Something that Zenoh has and this port has not.
+pub let E_ZENOH_UNSUPPORTED: string = "E_ZENOH_UNSUPPORTED";
+
+pub class ZenohError : Exception {
+    pub let code: string;
+    pub func constructor(code: string, message: string) {
+        super(code + ": " + message);
+        self.code = code;
+    }
+}
+
+## The code of `e`, "" for an exception that is not this library's.
+pub func zenohCodeOf(e: Exception): string {
+    if (e is ZenohError) { return (e as ZenohError).code; }
+    return "";
+}

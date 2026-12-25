@@ -1,0 +1,271 @@
+@mode(host.dual)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+# Ports: commons/zenoh-protocol/src/zenoh/mod.rs
+# Ports: commons/zenoh-protocol/src/zenoh/put.rs
+# Ports: commons/zenoh-protocol/src/zenoh/del.rs
+# Ports: commons/zenoh-protocol/src/zenoh/query.rs
+# Ports: commons/zenoh-protocol/src/zenoh/reply.rs
+# Ports: commons/zenoh-protocol/src/zenoh/err.rs
+# Ports: commons/zenoh-codec/src/zenoh/mod.rs
+# Ports: commons/zenoh-codec/src/zenoh/put.rs
+# Ports: commons/zenoh-codec/src/zenoh/del.rs
+# Ports: commons/zenoh-codec/src/zenoh/query.rs
+# Ports: commons/zenoh-codec/src/zenoh/reply.rs
+# Ports: commons/zenoh-codec/src/zenoh/err.rs
+
+# What pushes, requests and responses carry: values that are put or deleted, queries, and answers.
+
+from zenoh.error import (ZenohError, E_ZENOH_PROTOCOL);
+from zenoh.protocol.core import (Encoding, Timestamp, ZenohId, readEncoding, readTimestamp, writeEncoding, writeIdWith,
+    writeTimestamp);
+from zenoh.protocol.wire import (WireExt, WireReader, WireWriter, extWith, moreFlag, unknownExts, zbufExt);
+
+const PUT: int = 1;
+const DEL: int = 2;
+const QUERY: int = 3;
+const REPLY: int = 4;
+const ERR: int = 5;
+
+# (of the ids of extensions, 64 is their encoding: sized bytes)
+const SOURCE: int = 65;
+const PUT_ATTACHMENT: int = 67;
+const DEL_ATTACHMENT: int = 66;
+const QUERY_BODY: int = 67;
+const QUERY_ATTACHMENT: int = 69;
+
+pub const CONSOLIDATION_AUTO: int = 0;
+pub const CONSOLIDATION_NONE: int = 1;
+pub const CONSOLIDATION_MONOTONIC: int = 2;
+pub const CONSOLIDATION_LATEST: int = 3;
+
+## Which publisher a sample is from, and its number there.
+pub class SourceInfo {
+    pub let id: ZenohId;
+    pub let entity: int;
+    pub let number: int;
+    pub func constructor(id: ZenohId, entity: int, number: int) {
+        self.id = id;
+        self.entity = entity;
+        self.number = number;
+    }
+}
+safe func sourceExt(s: SourceInfo): WireExt {
+    var w = WireWriter(32);
+    writeIdWith(edits: w, s.id, 0);
+    w.zint(s.entity);
+    w.zint(s.number);
+    return zbufExt(1, w.toBytes());
+}
+safe func sourceIn(exts: list[WireExt]): SourceInfo? {
+    match extWith(exts, SOURCE) {
+        Some(x) => {
+            var r = WireReader(x.data);
+            let id = ZenohId(r.raw((r.u8() >> 4) + 1));
+            let entity = r.zint();
+            let number = r.zint();
+            return Some(SourceInfo(id, entity, number));
+        }
+        None => { return None; }
+    }
+}
+func dataOf(exts: list[WireExt], id: int): bytes? {
+    match extWith(exts, id) {
+        Some(x) => { return Some(x.data); }
+        None => { return None; }
+    }
+}
+
+## A value that is put, or that a key is deleted.
+pub class DataBody {
+    pub let isDelete: bool;
+    pub let timestamp: Timestamp?;
+    pub let encoding: Encoding;
+    pub let payload: bytes;
+    pub let attachment: bytes?;
+    pub let source: SourceInfo?;
+    ## Extensions that are only passed on.
+    pub let others: list[WireExt];
+    pub func constructor(isDelete: bool, timestamp: Timestamp?, encoding: Encoding, payload: bytes, attachment: bytes?,
+            source: SourceInfo?, others: list[WireExt] = []) {
+        self.isDelete = isDelete;
+        self.timestamp = timestamp;
+        self.encoding = encoding;
+        self.payload = payload;
+        self.attachment = attachment;
+        self.source = source;
+        self.others = others;
+    }
+    pub func stamped(t: Timestamp): DataBody {
+        return DataBody(self.isDelete, Some(t), self.encoding, self.payload, self.attachment, self.source, self.others);
+    }
+}
+
+pub safe func writeData(edits w: WireWriter, d: DataBody): void {
+    var exts: list[WireExt] = [];
+    match d.source {
+        Some(s) => { exts.push(sourceExt(s)); }
+        None => {}
+    }
+    match d.attachment {
+        Some(a) => { exts.push(zbufExt(if (d.isDelete) { 2 } else { 3 }, a)); }
+        None => {}
+    }
+    for (x in d.others) { exts.push(x); }
+    var header = (if (d.isDelete) { DEL } else { PUT }) | moreFlag(exts);
+    let coded = not d.isDelete and not d.encoding.isDefault();
+    match d.timestamp {
+        Some(t) => { header = header | 32; }
+        None => {}
+    }
+    if (coded) { header = header | 64; }
+    w.u8(header);
+    match d.timestamp {
+        Some(t) => { writeTimestamp(edits: w, t); }
+        None => {}
+    }
+    if (coded) { writeEncoding(edits: w, d.encoding); }
+    w.exts(exts);
+    if (not d.isDelete) { w.sized(d.payload); }
+}
+pub safe func readData(edits r: WireReader): DataBody {
+    let header = r.u8();
+    let kind = header & 31;
+    if (kind != PUT and kind != DEL) { throw ZenohError(E_ZENOH_PROTOCOL, "there is no data message " + kind.to_string()); }
+    let isDelete = kind == DEL;
+    var time: Timestamp? = None;
+    if ((header & 32) != 0) { time = Some(readTimestamp(edits: r)); }
+    var encoding = Encoding(0);
+    if (not isDelete and (header & 64) != 0) { encoding = readEncoding(edits: r); }
+    let exts = r.exts(header);
+    let attachment = if (isDelete) { DEL_ATTACHMENT } else { PUT_ATTACHMENT };
+    # (that a payload is in shared memory is a mandatory extension, which is refused here as it was not negotiated)
+    let others = unknownExts(exts, [SOURCE, attachment], "a sample");
+    let payload = if (isDelete) { b"" } else { r.sized() };
+    return DataBody(isDelete, time, encoding, payload, dataOf(exts, attachment), sourceIn(exts), others);
+}
+
+## A value that goes with a query, or with an answer that is an error.
+pub class Value {
+    pub let encoding: Encoding;
+    pub let payload: bytes;
+    pub func constructor(encoding: Encoding, payload: bytes) {
+        self.encoding = encoding;
+        self.payload = payload;
+    }
+}
+
+pub class QueryBody {
+    pub let consolidation: int;
+    pub let parameters: string;
+    pub let value: Value?;
+    pub let attachment: bytes?;
+    pub let source: SourceInfo?;
+    pub let others: list[WireExt];
+    pub func constructor(consolidation: int, parameters: string, value: Value?, attachment: bytes?, source: SourceInfo?,
+            others: list[WireExt] = []) {
+        self.consolidation = consolidation;
+        self.parameters = parameters;
+        self.value = value;
+        self.attachment = attachment;
+        self.source = source;
+        self.others = others;
+    }
+}
+pub safe func writeQuery(edits w: WireWriter, q: QueryBody): void {
+    var exts: list[WireExt] = [];
+    match q.source {
+        Some(s) => { exts.push(sourceExt(s)); }
+        None => {}
+    }
+    match q.value {
+        Some(v) => {
+            var b = WireWriter(v.payload.length() + 32);
+            writeEncoding(edits: b, v.encoding);
+            b.raw(v.payload);
+            exts.push(zbufExt(3, b.toBytes()));
+        }
+        None => {}
+    }
+    match q.attachment {
+        Some(a) => { exts.push(zbufExt(5, a)); }
+        None => {}
+    }
+    for (x in q.others) { exts.push(x); }
+    var header = QUERY | moreFlag(exts);
+    if (q.consolidation != CONSOLIDATION_AUTO) { header = header | 32; }
+    if (q.parameters != "") { header = header | 64; }
+    w.u8(header);
+    if (q.consolidation != CONSOLIDATION_AUTO) { w.zint(q.consolidation); }
+    if (q.parameters != "") { w.text(q.parameters); }
+    w.exts(exts);
+}
+safe func readConsolidation(edits r: WireReader, header: int): int {
+    if ((header & 32) == 0) { return CONSOLIDATION_AUTO; }
+    let n = r.zint();
+    return if (n >= 0 and n <= 3) { n } else { CONSOLIDATION_AUTO };
+}
+pub safe func readQuery(edits r: WireReader): QueryBody {
+    let header = r.u8();
+    if ((header & 31) != QUERY) { throw ZenohError(E_ZENOH_PROTOCOL, "a request without a query"); }
+    let consolidation = readConsolidation(edits: r, header);
+    var parameters = "";
+    if ((header & 64) != 0) { parameters = r.text(); }
+    let exts = r.exts(header);
+    let others = unknownExts(exts, [SOURCE, QUERY_BODY, QUERY_ATTACHMENT], "a query");
+    var value: Value? = None;
+    match extWith(exts, QUERY_BODY) {
+        Some(x) => {
+            var b = WireReader(x.data);
+            let e = readEncoding(edits: b);
+            value = Some(Value(e, b.rest()));
+        }
+        None => {}
+    }
+    return QueryBody(consolidation, parameters, value, dataOf(exts, QUERY_ATTACHMENT), sourceIn(exts), others);
+}
+
+## An answer: a sample, or an error.
+pub enum ReplyBody {
+    ## How the answers are to be consolidated, extensions that are only passed on, and the sample.
+    Sample(int, list[WireExt], DataBody),
+    ## An error, and extensions that are only passed on.
+    Failure(Value, list[WireExt])
+}
+pub safe func writeReply(edits w: WireWriter, a: ReplyBody): void {
+    match a {
+        ReplyBody.Sample(consolidation, exts, d) => {
+            let said = consolidation != CONSOLIDATION_AUTO;
+            w.u8(REPLY | (if (said) { 32 } else { 0 }) | moreFlag(exts));
+            if (said) { w.zint(consolidation); }
+            w.exts(exts);
+            writeData(edits: w, d);
+        }
+        ReplyBody.Failure(v, exts) => {
+            let coded = not v.encoding.isDefault();
+            w.u8(ERR | (if (coded) { 64 } else { 0 }) | moreFlag(exts));
+            if (coded) { writeEncoding(edits: w, v.encoding); }
+            w.exts(exts);
+            w.sized(v.payload);
+        }
+    }
+}
+pub safe func readReply(edits r: WireReader): ReplyBody {
+    let header = r.u8();
+    let kind = header & 31;
+    if (kind == REPLY) {
+        let consolidation = readConsolidation(edits: r, header);
+        let exts = unknownExts(r.exts(header), [], "a reply");
+        let d = readData(edits: r);
+        return ReplyBody.Sample(consolidation, exts, d);
+    }
+    if (kind == ERR) {
+        var encoding = Encoding(0);
+        if ((header & 64) != 0) { encoding = readEncoding(edits: r); }
+        let exts = r.exts(header);
+        let left = unknownExts(exts, [SOURCE], "an error reply");
+        let v = Value(encoding, r.sized());
+        return ReplyBody.Failure(v, exts);
+    }
+    throw ZenohError(E_ZENOH_PROTOCOL, "there is no answer " + kind.to_string());
+}

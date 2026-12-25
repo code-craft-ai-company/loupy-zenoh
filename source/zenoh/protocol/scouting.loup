@@ -1,0 +1,95 @@
+@mode(host.dual)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+# Ports: commons/zenoh-protocol/src/scouting/mod.rs
+# Ports: commons/zenoh-protocol/src/scouting/scout.rs
+# Ports: commons/zenoh-protocol/src/scouting/hello.rs
+# Ports: commons/zenoh-codec/src/scouting/mod.rs
+# Ports: commons/zenoh-codec/src/scouting/scout.rs
+# Ports: commons/zenoh-codec/src/scouting/hello.rs
+
+# The messages with which nodes find each other. (Written and read only: Loup's libraries have no UDP sockets to send them.)
+
+from zenoh.error import (ZenohError, E_ZENOH_PROTOCOL);
+from zenoh.protocol.core import (ZenohId, writeIdWith);
+from zenoh.protocol.wire import (WireReader, WireWriter, unknownExts);
+
+const SCOUT: int = 1;
+const HELLO: int = 2;
+
+## Who is there?
+pub class Scout {
+    pub let version: int;
+    ## The kinds of node that are looked for: 1 routers, 2 peers, 4 clients, added up.
+    pub let what: int;
+    pub let id: ZenohId?;
+    pub func constructor(version: int, what: int, id: ZenohId?) {
+        self.version = version;
+        self.what = what;
+        self.id = id;
+    }
+}
+## A node, and where it can be reached.
+pub class Hello {
+    pub let version: int;
+    pub let role: int;
+    pub let id: ZenohId;
+    pub let locators: list[string];
+    pub func constructor(version: int, role: int, id: ZenohId, locators: list[string]) {
+        self.version = version;
+        self.role = role;
+        self.id = id;
+        self.locators = locators;
+    }
+}
+pub enum ScoutingMessage {
+    Question(Scout),
+    Reply(Hello)
+}
+
+pub safe func writeScouting(edits w: WireWriter, m: ScoutingMessage): void {
+    match m {
+        ScoutingMessage.Question(s) => {
+            w.u8(SCOUT);
+            w.u8(s.version);
+            match s.id {
+                Some(id) => { writeIdWith(edits: w, id, (s.what & 7) | 8); }
+                None => { w.u8(s.what & 7); }
+            }
+        }
+        ScoutingMessage.Reply(h) => {
+            let n = h.locators.length();
+            w.u8(HELLO | (if (n > 0) { 32 } else { 0 }));
+            w.u8(h.version);
+            writeIdWith(edits: w, h.id, h.role);
+            if (n > 0) {
+                w.zint(n);
+                for (l in h.locators) { w.text(l); }
+            }
+        }
+    }
+}
+pub safe func readScouting(edits r: WireReader): ScoutingMessage {
+    let header = r.u8();
+    let kind = header & 31;
+    if (kind != SCOUT and kind != HELLO) { throw ZenohError(E_ZENOH_PROTOCOL, "there is no scouting message " + kind.to_string()); }
+    let version = r.u8();
+    let flags = r.u8();
+    if (kind == SCOUT) {
+        var id: ZenohId? = None;
+        if ((flags & 8) != 0) { id = Some(ZenohId(r.raw((flags >> 4) + 1))); }
+        let left = unknownExts(r.exts(header), [], "a scout");
+        let s = Scout(version, flags & 7, id);
+        return ScoutingMessage.Question(s);
+    }
+    if ((flags & 3) == 3) { throw ZenohError(E_ZENOH_PROTOCOL, "a node of no known kind"); }
+    let id = ZenohId(r.raw((flags >> 4) + 1));
+    var locators: list[string] = [];
+    if ((header & 32) != 0) {
+        let n = r.zint();
+        for (var i = 0; i < n; i = i + 1) { locators.push(r.text()); }
+    }
+    let left = unknownExts(r.exts(header), [], "a hello");
+    let h = Hello(version, flags & 3, id, locators);
+    return ScoutingMessage.Reply(h);
+}

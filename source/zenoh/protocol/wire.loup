@@ -1,0 +1,258 @@
+@mode(host.dual)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+# Ports: commons/zenoh-codec/src/core/zint.rs
+# Ports: commons/zenoh-codec/src/core/mod.rs
+# Ports: commons/zenoh-codec/src/common/extension.rs
+# Ports: commons/zenoh-protocol/src/common/extension.rs
+
+# The data types of Zenoh messages, written and read: numbers of variable length (zint), sized bytes, extensions.
+
+from io.buffer import (Buffer, BufferView);
+from zenoh.error import (ZenohError, E_ZENOH_PROTOCOL);
+
+## The bit that every message and extension header has for "extensions follow".
+pub const FLAG_Z: int = 128;
+
+# An extension's header: Z, two bits of encoding, M (mandatory), four bits of number.
+pub const EXT_UNIT: int = 0;
+pub const EXT_Z64: int = 32;
+pub const EXT_ZBUF: int = 64;
+pub const EXT_M: int = 16;
+
+# Every byte value as a view of one byte: `io.buffer` appends views and text, not numbers.
+func oneByteViews(): list[BufferView] {
+    var ints: list[int] = [];
+    for (var i = 0; i < 256; i = i + 1) { ints.push(i); }
+    let all = BufferView.of(bytesFromInts(ints));
+    var out: list[BufferView] = [];
+    for (var i = 0; i < 256; i = i + 1) { out.push(all.slice(i, i + 1)); }
+    return out;
+}
+let ONE_BYTE: list[BufferView] = oneByteViews();
+
+## The seven low bits gone, as for a number without a sign.
+func shifted7(n: int): int { return (n >> 7) & 0x01FFFFFFFFFFFFFF; }
+
+## How many bytes the number takes.
+pub func zintLength(n: int): int {
+    var size = 1;
+    var rest = shifted7(n);
+    while (rest != 0 and size < 9) {
+        size = size + 1;
+        rest = shifted7(rest);
+    }
+    return size;
+}
+
+## Bytes put together, in a buffer that grows.
+pub class WireWriter {
+    var _buf: Buffer;
+
+    pub func constructor(capacity: int = 256) { self._buf = Buffer.allocate(capacity); }
+
+    pub func length(): int { return self._buf.length(); }
+    pub func view(): BufferView { return self._buf.filled(); }
+    pub func toBytes(): bytes { return self._buf.filled().toBytes(); }
+    pub safe modifier func reset(): void {
+        let b = self._buf;
+        b.clear();
+    }
+
+    safe modifier func _room(n: int): void {
+        let b = self._buf;
+        if (b._freeLength() >= n) { return; }
+        var size = b.capacity() * 2;
+        while (size < b.length() + n) { size = size * 2; }
+        let grown = Buffer.allocate(size);
+        grown.append(b.filled());
+        self._buf = grown;
+    }
+
+    pub safe modifier func u8(n: int): void {
+        self._room(1);
+        let b = self._buf;
+        let v = ONE_BYTE[n & 255];
+        b.append(v);
+    }
+    ## Two bytes, the low one first.
+    pub safe modifier func u16le(n: int): void {
+        self.u8(n);
+        self.u8(n >> 8);
+    }
+    ## A number of variable length: seven bits a byte, the low ones first; a ninth byte has eight.
+    pub safe modifier func zint(n: int): void {
+        var rest = n;
+        var k = 0;
+        while (k < 8 and shifted7(rest) != 0) {
+            self.u8((rest & 127) | 128);
+            rest = shifted7(rest);
+            k = k + 1;
+        }
+        self.u8(rest);
+    }
+    pub safe modifier func raw(data: bytes): void {
+        if (data.length() == 0) { return; }
+        self.view_(BufferView.of(data));
+    }
+    pub safe modifier func view_(v: BufferView): void {
+        self._room(v.length());
+        let b = self._buf;
+        b.append(v);
+    }
+    ## The length, then the bytes.
+    pub safe modifier func sized(data: bytes): void {
+        self.zint(data.length());
+        self.raw(data);
+    }
+    pub safe modifier func text(s: string): void {
+        let n = s.byteLength();
+        self.zint(n);
+        self._room(n);
+        let b = self._buf;
+        b.appendText(s);
+    }
+    ## Extensions, which end a message's header part. The message's own header must have had `FLAG_Z` if there are any.
+    pub safe modifier func exts(all: list[WireExt]): void {
+        let n = all.length();
+        for (var i = 0; i < n; i = i + 1) {
+            let x = all[i];
+            var header = x.id;
+            if (i + 1 < n) { header = header | FLAG_Z; }
+            self.u8(header);
+            let kind = x.id & 96;
+            if (kind == EXT_Z64) { self.zint(x.value); }
+            if (kind == EXT_ZBUF) { self.sized(x.data); }
+        }
+    }
+}
+
+## An extension of a message. `id` is its header without `FLAG_Z`: number, encoding, and whether it is mandatory.
+pub class WireExt {
+    pub let id: int;
+    pub let value: int;
+    pub let data: bytes;
+    pub func constructor(id: int, value: int, data: bytes) {
+        self.id = id;
+        self.value = value;
+        self.data = data;
+    }
+}
+pub func unitExt(id: int): WireExt { return WireExt(id | EXT_UNIT, 0, b""); }
+pub func z64Ext(id: int, value: int): WireExt { return WireExt(id | EXT_Z64, value, b""); }
+pub func zbufExt(id: int, data: bytes): WireExt { return WireExt(id | EXT_ZBUF, 0, data); }
+
+## `FLAG_Z` if there are extensions, for a message's header.
+pub func moreFlag(exts: list[WireExt]): int { return if (exts.length() > 0) { FLAG_Z } else { 0 }; }
+
+## The extension with this id, if it is there.
+pub func extWith(exts: list[WireExt], id: int): WireExt? {
+    for (x in exts) { if (x.id == id) { return Some(x); } }
+    return None;
+}
+
+## The extensions that a message does not know: those it must know are an error, the others are returned.
+pub func unknownExts(exts: list[WireExt], known: list[int], what: string): list[WireExt] {
+    var out: list[WireExt] = [];
+    for (x in exts) {
+        if (not known.contains(x.id)) {
+            if ((x.id & EXT_M) != 0) {
+                throw ZenohError(E_ZENOH_PROTOCOL, what + " has a mandatory extension that is not known: " + x.id.to_string());
+            }
+            out.push(x);
+        }
+    }
+    return out;
+}
+
+## Takes messages apart. Reading past the end is E_ZENOH_PROTOCOL.
+pub class WireReader {
+    let _data: bytes;
+    var _at: int;
+    let _end: int;
+
+    pub func constructor(data: bytes) {
+        self._data = data;
+        self._at = 0;
+        self._end = data.length();
+    }
+
+    pub func remaining(): int { return self._end - self._at; }
+    ## Where the next byte is.
+    pub func position(): int { return self._at; }
+    ## The next byte, which stays unread; -1 at the end.
+    pub func peek(): int {
+        if (self._at >= self._end) { return -1; }
+        return self._data[self._at];
+    }
+    pub safe modifier func u8(): int {
+        if (self._at >= self._end) { throw ZenohError(E_ZENOH_PROTOCOL, "a message ends before its last field"); }
+        let b = self._data[self._at];
+        self._at = self._at + 1;
+        return b;
+    }
+    pub safe modifier func u16le(): int {
+        let low = self.u8();
+        return low | (self.u8() << 8);
+    }
+    pub safe modifier func zint(): int {
+        var out = 0;
+        var shift = 0;
+        var b = self.u8();
+        while ((b & 128) != 0 and shift != 56) {
+            out = out | ((b & 127) << shift);
+            b = self.u8();
+            shift = shift + 7;
+        }
+        # (the ninth byte's high bit is the number's)
+        if (b >= 128) { return out | ((b & 127) << shift) | (1 << 63); }
+        return out | (b << shift);
+    }
+    ## A number of at most `max`.
+    pub safe modifier func bounded(max: int): int {
+        let n = self.zint();
+        if (n < 0 or n > max) { throw ZenohError(E_ZENOH_PROTOCOL, "the number " + n.to_string() + " is out of range"); }
+        return n;
+    }
+    pub safe modifier func raw(count: int): bytes {
+        if (count < 0 or count > self.remaining()) {
+            throw ZenohError(E_ZENOH_PROTOCOL, "a message ends before its last field");
+        }
+        let from_ = self._at;
+        self._at = from_ + count;
+        return self._data.slice(from_, from_ + count);
+    }
+    pub safe modifier func rest(): bytes { return self.raw(self.remaining()); }
+    pub safe modifier func sized(): bytes { return self.raw(self.zint()); }
+    pub safe modifier func text(): string {
+        let data = self.sized();
+        try {
+            return data.decode();
+        } catch (Exception as e) {
+            throw ZenohError(E_ZENOH_PROTOCOL, "a text is not UTF-8");
+        }
+    }
+    ## The extensions that follow when `header` says so.
+    pub safe modifier func exts(header: int): list[WireExt] {
+        var out: list[WireExt] = [];
+        var more = (header & FLAG_Z) != 0;
+        while (more) {
+            let h = self.u8();
+            more = (h & FLAG_Z) != 0;
+            let id = h & 127;
+            let kind = id & 96;
+            if (kind == EXT_UNIT) {
+                out.push(WireExt(id, 0, b""));
+            } else if (kind == EXT_Z64) {
+                let v = self.zint();
+                out.push(WireExt(id, v, b""));
+            } else if (kind == EXT_ZBUF) {
+                let d = self.sized();
+                out.push(WireExt(id, 0, d));
+            } else {
+                throw ZenohError(E_ZENOH_PROTOCOL, "an extension has no known encoding");
+            }
+        }
+        return out;
+    }
+}

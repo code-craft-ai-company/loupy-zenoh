@@ -1,0 +1,233 @@
+@mode(host.dual)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+# Ports: commons/zenoh-protocol/src/core/mod.rs (partial)
+# Ports: commons/zenoh-protocol/src/core/whatami.rs (partial)
+# Ports: commons/zenoh-protocol/src/core/encoding.rs
+# Ports: commons/zenoh-protocol/src/core/wire_expr.rs
+# Ports: commons/zenoh-codec/src/core/encoding.rs
+# Ports: commons/zenoh-codec/src/core/timestamp.rs
+# Ports: commons/zenoh-codec/src/core/wire_expr.rs
+# Ports: commons/zenoh-codec/src/core/zenohid.rs
+
+# What the messages are made of: ids of nodes, timestamps, encodings, qualities of service, key expressions on the wire.
+
+from system.text import (toBytes);
+from zenoh.error import (ZenohError, E_ZENOH_ARGUMENT, E_ZENOH_PROTOCOL);
+from zenoh.protocol.wire import (WireExt, WireReader, WireWriter);
+
+pub const PROTOCOL_VERSION: int = 9;
+
+pub const ROUTER: int = 0;
+pub const PEER: int = 1;
+pub const CLIENT: int = 2;
+
+pub func roleName(role: int): string {
+    if (role == ROUTER) { return "router"; }
+    if (role == PEER) { return "peer"; }
+    return "client";
+}
+
+pub const PRIORITY_CONTROL: int = 0;
+pub const PRIORITY_REAL_TIME: int = 1;
+pub const PRIORITY_INTERACTIVE_HIGH: int = 2;
+pub const PRIORITY_INTERACTIVE_LOW: int = 3;
+pub const PRIORITY_DATA_HIGH: int = 4;
+pub const PRIORITY_DATA: int = 5;
+pub const PRIORITY_DATA_LOW: int = 6;
+pub const PRIORITY_BACKGROUND: int = 7;
+
+## How a message is to travel: its priority, whether it waits when the way is congested (or is dropped), whether it is
+## sent without waiting for others to share a batch with.
+pub struct Qos {
+    pub let priority: int = PRIORITY_DATA;
+    pub let block: bool = false;
+    pub let express: bool = false;
+}
+
+pub const QOS_BLOCK: int = 8;
+pub const QOS_EXPRESS: int = 16;
+## What a message without the extension has.
+pub const QOS_DEFAULT: int = PRIORITY_DATA;
+
+pub func qosBits(q: Qos): int {
+    var n = q.priority & 7;
+    if (q.block) { n = n | QOS_BLOCK; }
+    if (q.express) { n = n | QOS_EXPRESS; }
+    return n;
+}
+pub func qosOf(bits: int): Qos {
+    return Qos(priority=bits & 7, block=(bits & QOS_BLOCK) != 0, express=(bits & QOS_EXPRESS) != 0);
+}
+
+const HEX: string = "0123456789abcdef";
+
+func hexValue(c: string): int {
+    let at = HEX.indexOf(c);
+    if (at < 0 or c.length() != 1) { throw ZenohError(E_ZENOH_ARGUMENT, "'" + c + "' is no hexadecimal digit"); }
+    return at;
+}
+
+## The id of a node: 1 to 16 bytes, the lowest first, of which the last is not 0.
+pub class ZenohId {
+    pub let data: bytes;
+
+    pub func constructor(data: bytes) {
+        var n = data.length();
+        while (n > 0 and data[n - 1] == 0) { n = n - 1; }
+        if (n == 0 or n > 16) { throw ZenohError(E_ZENOH_PROTOCOL, "an id of " + n.to_string() + " bytes"); }
+        self.data = data.slice(0, n);
+    }
+    ## From what `text()` gives.
+    pub static func parse(text: string): ZenohId {
+        let digits = text.toLowerCase();
+        if (digits == "" or digits.length() > 32 or digits.startsWith("0")) {
+            throw ZenohError(E_ZENOH_ARGUMENT, "'" + text + "' is no id: up to 32 hexadecimal digits, the first not 0");
+        }
+        let even = if (digits.length() % 2 == 1) { "0" + digits } else { digits };
+        var out: list[int] = [];
+        for (var i = even.length() - 2; i >= 0; i = i - 2) {
+            out.push(hexValue(even.substring(i, i + 1)) * 16 + hexValue(even.substring(i + 1, i + 2)));
+        }
+        return ZenohId(bytesFromInts(out));
+    }
+    ## As a hexadecimal number.
+    pub func text(): string {
+        var out = "";
+        for (var i = self.data.length() - 1; i >= 0; i = i - 1) {
+            let b = self.data[i];
+            if (b >= 16 or out != "") { out = out + HEX.substring(b >> 4, (b >> 4) + 1); }
+            out = out + HEX.substring(b & 15, (b & 15) + 1);
+        }
+        return out;
+    }
+    pub func equals(other: ZenohId): bool { return self.data == other.data; }
+}
+
+## A byte with the id's length and `low` in its low half, then the id.
+pub safe func writeIdWith(edits w: WireWriter, id: ZenohId, low: int): void {
+    w.u8(((id.data.length() - 1) << 4) | low);
+    w.raw(id.data);
+}
+
+## When a sample was made: 32 bits of seconds since 1970, 32 of fractions, and the id of whose clock it was.
+pub class Timestamp {
+    pub let time: int;
+    pub let id: ZenohId;
+    pub func constructor(time: int, id: ZenohId) {
+        self.time = time;
+        self.id = id;
+    }
+    ## Milliseconds since 1970.
+    pub func millis(): int {
+        let seconds = (self.time >> 32) & 0xFFFFFFFF;
+        return seconds * 1000 + (((self.time & 0xFFFFFFFF) * 1000) >> 32);
+    }
+    ## Above 0 when this one is later, 0 when they are the same.
+    pub func compare(other: Timestamp): int {
+        if (self.time != other.time) {
+            # (as numbers without a sign)
+            let mine = (self.time >> 1) & 0x7FFFFFFFFFFFFFFF;
+            let its = (other.time >> 1) & 0x7FFFFFFFFFFFFFFF;
+            if (mine != its) { return if (mine > its) { 1 } else { 0 - 1 }; }
+            return if ((self.time & 1) > (other.time & 1)) { 1 } else { 0 - 1 };
+        }
+        let a = self.id.data;
+        let b = other.id.data;
+        if (a.length() != b.length()) { return if (a.length() > b.length()) { 1 } else { 0 - 1 }; }
+        for (var i = a.length() - 1; i >= 0; i = i - 1) {
+            if (a[i] != b[i]) { return if (a[i] > b[i]) { 1 } else { 0 - 1 }; }
+        }
+        return 0;
+    }
+}
+pub safe func writeTimestamp(edits w: WireWriter, t: Timestamp): void {
+    w.zint(t.time);
+    w.sized(t.id.data);
+}
+pub safe func readTimestamp(edits r: WireReader): Timestamp {
+    let time = r.zint();
+    let id = r.sized();
+    return Timestamp(time, ZenohId(id));
+}
+
+const ENCODING_NAMES: list[string] = ["zenoh/bytes", "zenoh/string", "zenoh/serialized", "application/octet-stream", "text/plain", "application/json", "text/json", "application/cdr", "application/cbor", "application/yaml", "text/yaml", "text/json5", "application/python-serialized-object", "application/protobuf", "application/java-serialized-object", "application/openmetrics-text", "image/png", "image/jpeg", "image/gif", "image/bmp", "image/webp", "application/xml", "application/x-www-form-urlencoded", "text/html", "text/xml", "text/css", "text/javascript", "text/markdown", "text/csv", "application/sql", "application/coap-payload", "application/json-patch+json", "application/json-seq", "application/jsonpath", "application/jwt", "application/mp4", "application/soap+xml", "application/yang", "audio/aac", "audio/flac", "audio/mp4", "audio/ogg", "audio/vorbis", "video/h261", "video/h263", "video/h264", "video/h265", "video/h266", "video/mp4", "video/ogg", "video/raw", "video/vp8", "video/vp9"];
+
+## What kind of thing a payload is: one of the known names, and a schema of one's own.
+pub class Encoding {
+    pub let id: int;
+    pub let schema: bytes;
+    pub func constructor(id: int, schema: bytes = b"") {
+        self.id = id;
+        self.schema = schema;
+    }
+    ## Such as `text/plain` or `application/json;my-schema`. A name that is not known is a schema of `zenoh/bytes`.
+    pub static func parse(text: string): Encoding {
+        if (text == "") { return Encoding(0); }
+        let at = text.indexOf(";");
+        let name = if (at < 0) { text } else { text.substring(0, at) };
+        let id = ENCODING_NAMES.indexOf(name);
+        if (id < 0) { return Encoding(0, toBytes(text)); }
+        if (at < 0) { return Encoding(id); }
+        return Encoding(id, toBytes(text.substring(at + 1, text.length())));
+    }
+    pub func isDefault(): bool { return self.id == 0 and self.schema.length() == 0; }
+    pub func text(): string {
+        var name = "unknown(" + self.id.to_string() + ")";
+        if (self.id < ENCODING_NAMES.length()) { name = ENCODING_NAMES[self.id]; }
+        if (self.schema.length() == 0) { return name; }
+        try {
+            return name + ";" + self.schema.decode();
+        } catch (Exception as e) {
+            return name + ";unknown(non-utf8)";
+        }
+    }
+}
+pub safe func writeEncoding(edits w: WireWriter, e: Encoding): void {
+    let n = e.schema.length();
+    if (n > 255) { throw ZenohError(E_ZENOH_ARGUMENT, "an encoding's schema has at most 255 bytes"); }
+    w.zint((e.id << 1) | (if (n > 0) { 1 } else { 0 }));
+    if (n > 0) { w.sized(e.schema); }
+}
+pub safe func readEncoding(edits r: WireReader): Encoding {
+    let n = r.bounded(0xFFFFFFFF);
+    if ((n & 1) == 0) { return Encoding(n >> 1); }
+    let schema = r.sized();
+    if (schema.length() > 255) { throw ZenohError(E_ZENOH_PROTOCOL, "an encoding's schema is too long"); }
+    return Encoding((n >> 1) & 0xFFFF, schema);
+}
+
+## A key expression in a message: the number that one side declared for its beginning (0: none), and the rest of it.
+pub class WireExpr {
+    pub let scope: int;
+    pub let suffix: string;
+    ## The number is one that the sender of the message declared, not its receiver.
+    pub let bySender: bool;
+    pub func constructor(scope: int, suffix: string, bySender: bool) {
+        self.scope = scope;
+        self.suffix = suffix;
+        self.bySender = bySender;
+    }
+}
+pub func fullExpr(key: string): WireExpr { return WireExpr(0, key, false); }
+
+const FLAG_N: int = 32;
+const FLAG_M: int = 64;
+
+## The bits that a message's header has for the key expression.
+pub func exprFlags(x: WireExpr): int {
+    var n = 0;
+    if (x.suffix != "") { n = n | FLAG_N; }
+    if (x.bySender) { n = n | FLAG_M; }
+    return n;
+}
+pub safe func writeExpr(edits w: WireWriter, x: WireExpr): void {
+    w.zint(x.scope);
+    if (x.suffix != "") { w.text(x.suffix); }
+}
+pub safe func readExpr(edits r: WireReader, header: int): WireExpr {
+    let scope = r.bounded(0xFFFF);
+    var suffix = "";
+    if ((header & FLAG_N) != 0) { suffix = r.text(); }
+    return WireExpr(scope, suffix, (header & FLAG_M) != 0);
+}

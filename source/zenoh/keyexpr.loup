@@ -1,0 +1,211 @@
+@mode(host.dual)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+# Ports: commons/zenoh-keyexpr/src/key_expr/borrowed.rs (partial)
+# Ports: commons/zenoh-keyexpr/src/key_expr/canon.rs
+# Ports: commons/zenoh-keyexpr/src/key_expr/include.rs
+# Ports: commons/zenoh-keyexpr/src/key_expr/intersect/mod.rs
+# Ports: commons/zenoh-keyexpr/src/key_expr/intersect/classical.rs
+
+# Key expressions: chunks between slashes, where `*` is any one chunk, `**` any number of them and `$*` any part of
+# one. A chunk that starts with `@` is verbatim: only the same chunk matches it. A key expression is a plain `string`
+# here; `checkKeyexpr` says whether it is one.
+
+from zenoh.error import (ZenohError, E_ZENOH_KEYEXPR);
+
+func refusal(why: string, key: string): string { return "'" + key + "' is no key expression: " + why; }
+
+## What is wrong with `key`, "" for a valid and canonical key expression.
+pub func keyexprProblem(key: string): string {
+    if (key == "" or key.startsWith("/") or key.endsWith("/") or key.contains("//")) {
+        return refusal("it has an empty chunk", key);
+    }
+    if (key.contains("#") or key.contains("?")) { return refusal("'#' and '?' are not allowed", key); }
+    var previous = "";
+    for (chunk in key.split("/")) {
+        if (chunk == "*" and previous == "**") { return refusal("'**/*' is to be written '*/**'", key); }
+        if (chunk == "**" and previous == "**") { return refusal("'**/**' is to be written '**'", key); }
+        if (chunk != "*" and chunk != "**") {
+            if (chunk == "$*") { return refusal("a chunk '$*' is to be written '*'", key); }
+            if (chunk.contains("$*$*")) { return refusal("'$*$*' is to be written '$*'", key); }
+            let plain = chunk.replace("$*", "");
+            if (plain.contains("$")) { return refusal("'$' must be followed by '*'", key); }
+            if (plain.contains("*")) { return refusal("'*' must be a chunk of its own, or be written '$*'", key); }
+        }
+        previous = chunk;
+    }
+    return "";
+}
+
+pub func isKeyexpr(key: string): bool { return keyexprProblem(key) == ""; }
+
+## `key`, or an E_ZENOH_KEYEXPR.
+pub func checkKeyexpr(key: string): string {
+    let problem = keyexprProblem(key);
+    if (problem != "") { throw ZenohError(E_ZENOH_KEYEXPR, problem); }
+    return key;
+}
+
+## `key` in its canonical form: `**/**` is `**`, `**/*` is `*/**`, `$*$*` is `$*` and a lone `$*` is `*`. The result
+## may still not be valid for other reasons.
+pub func canonized(key: string): string {
+    var out: list[string] = [];
+    var deep = false;
+    for (written in key.split("/")) {
+        var chunk = written;
+        while (chunk.contains("$*$*")) { chunk = chunk.replace("$*$*", "$*"); }
+        if (chunk == "$*") { chunk = "*"; }
+        if (chunk == "**") {
+            deep = true;
+        } else {
+            # (`**` goes behind the `*` that follow it)
+            if (deep and chunk != "*") {
+                out.push("**");
+                deep = false;
+            }
+            out.push(chunk);
+        }
+    }
+    if (deep) { out.push("**"); }
+    return out.join("/");
+}
+
+## Whether there is no wildcard in it: it is the key of one resource.
+pub func isConcrete(key: string): bool { return not key.contains("*"); }
+
+func isVerbatim(chunk: string): bool { return chunk.startsWith("@"); }
+
+func verbatimFrom(chunks: list[string], at: int): bool {
+    for (var i = at; i < chunks.length(); i = i + 1) { if (isVerbatim(chunks[i])) { return true; } }
+    return false;
+}
+
+# Two chunks that may have `$*` in them, from `i` and `j` on.
+func partsMeet(a: string, i: int, b: string, j: int): bool {
+    let aEnd = i >= a.length();
+    let bEnd = j >= b.length();
+    if (aEnd and bEnd) { return true; }
+    let aWild = not aEnd and a.charAt(i) == "$";
+    let bWild = not bEnd and b.charAt(j) == "$";
+    if (aWild) {
+        if (i + 2 >= a.length()) { return true; }
+        if (partsMeet(a, i + 2, b, j)) { return true; }
+        if (bEnd) { return false; }
+        return partsMeet(a, i, b, if (bWild) { j + 2 } else { j + 1 });
+    }
+    if (bWild) {
+        if (j + 2 >= b.length()) { return true; }
+        if (partsMeet(a, i, b, j + 2)) { return true; }
+        if (aEnd) { return false; }
+        return partsMeet(a, i + 1, b, j);
+    }
+    if (aEnd or bEnd) { return false; }
+    if (a.charAt(i) != b.charAt(j)) { return false; }
+    return partsMeet(a, i + 1, b, j + 1);
+}
+
+func chunksMeet(a: string, b: string): bool {
+    if (a == b) { return true; }
+    if (isVerbatim(a) or isVerbatim(b)) { return false; }
+    if (a == "*" or b == "*") { return true; }
+    if (not a.contains("$") and not b.contains("$")) { return false; }
+    return partsMeet(a, 0, b, 0);
+}
+
+func listsMeet(a: list[string], from_: int, b: list[string], start: int): bool {
+    var i = from_;
+    var j = start;
+    while (i < a.length() and j < b.length()) {
+        if (a[i] == "**") {
+            if (i + 1 == a.length()) { return not verbatimFrom(b, j); }
+            if (not isVerbatim(b[j]) and listsMeet(a, i, b, j + 1)) { return true; }
+            return listsMeet(a, i + 1, b, j);
+        }
+        if (b[j] == "**") {
+            if (j + 1 == b.length()) { return not verbatimFrom(a, i); }
+            if (not isVerbatim(a[i]) and listsMeet(a, i + 1, b, j)) { return true; }
+            return listsMeet(a, i, b, j + 1);
+        }
+        if (not chunksMeet(a[i], b[j])) { return false; }
+        i = i + 1;
+        j = j + 1;
+    }
+    let aDone = i == a.length() or (i + 1 == a.length() and a[i] == "**");
+    let bDone = j == b.length() or (j + 1 == b.length() and b[j] == "**");
+    return aDone and bDone;
+}
+
+## Whether some key matches both.
+pub func intersects(a: string, b: string): bool {
+    if (a == b) { return true; }
+    if (isConcrete(a) and isConcrete(b)) { return false; }
+    return listsMeet(a.split("/"), 0, b.split("/"), 0);
+}
+
+func chunkIncludes(a: string, b: string): bool {
+    if (a == b) { return true; }
+    if (isVerbatim(a) or isVerbatim(b)) { return false; }
+    if (a == "*") { return true; }
+    if (not a.contains("$")) { return false; }
+    let parts = a.split("$*");
+    let last = parts.length() - 1;
+    if (not b.startsWith(parts[0])) { return false; }
+    var rest = b.substring(parts[0].length(), b.length());
+    if (not rest.endsWith(parts[last])) { return false; }
+    rest = rest.substring(0, rest.length() - parts[last].length());
+    for (var k = 1; k < last; k = k + 1) {
+        let at = rest.indexOf(parts[k]);
+        if (at < 0) { return false; }
+        rest = rest.substring(at + parts[k].length(), rest.length());
+    }
+    return true;
+}
+
+func listIncludes(a: list[string], from_: int, b: list[string], start: int): bool {
+    var i = from_;
+    var j = start;
+    while (true) {
+        let last = i + 1 == a.length();
+        if (a[i] == "**") {
+            if (last) {
+                if (not verbatimFrom(b, j)) { return true; }
+            } else if (listIncludes(a, i + 1, b, j)) {
+                return true;
+            }
+            if (j >= b.length() or isVerbatim(b[j])) { return false; }
+            j = j + 1;
+            if (j >= b.length()) { return false; }
+        } else {
+            if (j >= b.length() or b[j] == "**" or not chunkIncludes(a[i], b[j])) { return false; }
+            j = j + 1;
+            if (last) { return j == b.length(); }
+            i = i + 1;
+        }
+    }
+    return false;
+}
+
+## Whether every key that matches `b` matches `a`.
+pub func includes(a: string, b: string): bool {
+    if (a == b) { return true; }
+    if (isConcrete(a)) { return false; }
+    return listIncludes(a.split("/"), 0, b.split("/"), 0);
+}
+
+pub enum Relation {
+    Disjoint,
+    Intersects,
+    Includes,
+    Equals
+}
+
+## What the keys of `a` are to those of `b`.
+pub func relationOf(a: string, b: string): Relation {
+    if (not intersects(a, b)) { return Relation.Disjoint; }
+    if (not includes(a, b)) { return Relation.Intersects; }
+    if (includes(b, a)) { return Relation.Equals; }
+    return Relation.Includes;
+}
+
+## `a/b`.
+pub func joined(a: string, b: string): string { return checkKeyexpr(canonized(a + "/" + b)); }

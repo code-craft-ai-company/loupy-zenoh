@@ -1,0 +1,290 @@
+@mode(host.dual)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+# Ports: commons/zenoh-protocol/src/transport/mod.rs (partial)
+# Ports: commons/zenoh-protocol/src/transport/init.rs
+# Ports: commons/zenoh-protocol/src/transport/open.rs
+# Ports: commons/zenoh-protocol/src/transport/close.rs
+# Ports: commons/zenoh-protocol/src/transport/keepalive.rs
+# Ports: commons/zenoh-protocol/src/transport/frame.rs
+# Ports: commons/zenoh-protocol/src/transport/fragment.rs
+# Ports: commons/zenoh-codec/src/transport/mod.rs (partial)
+# Ports: commons/zenoh-codec/src/transport/init.rs
+# Ports: commons/zenoh-codec/src/transport/open.rs
+# Ports: commons/zenoh-codec/src/transport/close.rs
+# Ports: commons/zenoh-codec/src/transport/keepalive.rs
+# Ports: commons/zenoh-codec/src/transport/frame.rs
+# Ports: commons/zenoh-codec/src/transport/fragment.rs
+
+# The messages between two nodes that are connected: the handshake, signs of life, and what carries network messages.
+
+from zenoh.error import (ZenohError, E_ZENOH_PROTOCOL);
+from zenoh.protocol.core import (QOS_DEFAULT, ZenohId, writeIdWith);
+from zenoh.protocol.wire import (EXT_M, WireExt, WireReader, WireWriter, extWith, moreFlag, unitExt, unknownExts, z64Ext);
+
+const OAM: int = 0;
+const INIT: int = 1;
+const OPEN: int = 2;
+const CLOSE: int = 3;
+const KEEP_ALIVE: int = 4;
+const FRAME: int = 5;
+const FRAGMENT: int = 6;
+
+const FLAG_A: int = 32;
+const FLAG_S: int = 64;
+
+pub const DEFAULT_BATCH: int = 65535;
+## Two bits for the sequence numbers and two for the ids of requests: 0 is 8 bits, 1 is 16, 2 is 32, 3 is 64.
+pub const DEFAULT_RESOLUTION: int = 10;
+
+pub const CLOSE_GENERIC: int = 0;
+pub const CLOSE_UNSUPPORTED: int = 1;
+pub const CLOSE_INVALID: int = 2;
+pub const CLOSE_MAX_SESSIONS: int = 3;
+pub const CLOSE_MAX_LINKS: int = 4;
+pub const CLOSE_EXPIRED: int = 5;
+pub const CLOSE_UNRESPONSIVE: int = 6;
+pub const CLOSE_CONNECTION_TO_SELF: int = 7;
+
+pub func closeReason(n: int): string {
+    let names = ["generic", "unsupported", "invalid", "too many sessions", "too many links", "expired", "unresponsive",
+        "a connection to itself"];
+    if (n >= 0 and n < names.length()) { return names[n]; }
+    return n.to_string();
+}
+
+## Ids of extensions of the handshake, as they are in a header.
+pub const INIT_QOS: int = 1;
+pub const INIT_PATCH: int = 39;
+const FRAME_QOS: int = 49;
+const FRAGMENT_FIRST: int = 2;
+const FRAGMENT_DROP: int = 3;
+
+pub class Init {
+    pub let isAck: bool;
+    pub let version: int;
+    pub let role: int;
+    pub let id: ZenohId;
+    pub let resolution: int;
+    pub let batch: int;
+    ## Only an acknowledgement has one: what the other side is to send back.
+    pub let cookie: bytes;
+    pub let exts: list[WireExt];
+    pub func constructor(isAck: bool, version: int, role: int, id: ZenohId, resolution: int, batch: int, cookie: bytes,
+            exts: list[WireExt]) {
+        self.isAck = isAck;
+        self.version = version;
+        self.role = role;
+        self.id = id;
+        self.resolution = resolution;
+        self.batch = batch;
+        self.cookie = cookie;
+        self.exts = exts;
+    }
+}
+pub class Open {
+    pub let isAck: bool;
+    ## In milliseconds: who is silent for that long is gone.
+    pub let lease: int;
+    pub let firstNumber: int;
+    ## What the acknowledgement of the `Init` had; an `Open` that is one itself has none.
+    pub let cookie: bytes;
+    pub let exts: list[WireExt];
+    pub func constructor(isAck: bool, lease: int, firstNumber: int, cookie: bytes, exts: list[WireExt]) {
+        self.isAck = isAck;
+        self.lease = lease;
+        self.firstNumber = firstNumber;
+        self.cookie = cookie;
+        self.exts = exts;
+    }
+}
+pub class Close {
+    pub let reason: int;
+    ## The session is over, not only this link of it.
+    pub let ofSession: bool;
+    pub func constructor(reason: int, ofSession: bool) {
+        self.reason = reason;
+        self.ofSession = ofSession;
+    }
+}
+## Before network messages, whole ones, that follow it in the batch.
+pub class FrameHead {
+    pub let reliable: bool;
+    pub let number: int;
+    pub let priority: int;
+    pub func constructor(reliable: bool, number: int, priority: int) {
+        self.reliable = reliable;
+        self.number = number;
+        self.priority = priority;
+    }
+}
+## A part of a network message that is too large for a batch. It takes the rest of its batch.
+pub class Fragment {
+    pub let reliable: bool;
+    pub let more: bool;
+    pub let number: int;
+    pub let priority: int;
+    pub let isFirst: bool;
+    ## The message will not be completed.
+    pub let isDropped: bool;
+    pub let part: bytes;
+    pub func constructor(reliable: bool, more: bool, number: int, priority: int, isFirst: bool, isDropped: bool, part: bytes) {
+        self.reliable = reliable;
+        self.more = more;
+        self.number = number;
+        self.priority = priority;
+        self.isFirst = isFirst;
+        self.isDropped = isDropped;
+        self.part = part;
+    }
+}
+
+pub enum TransportMessage {
+    Greeting(Init),
+    Opening(Open),
+    Closing(Close),
+    Alive,
+    Messages(FrameHead),
+    Part(Fragment),
+    ## One for administration, which is only skipped.
+    Admin
+}
+
+func isLarge(resolution: int, batch: int): bool { return resolution != DEFAULT_RESOLUTION or batch != DEFAULT_BATCH; }
+
+func priorityExts(priority: int): list[WireExt] {
+    if (priority == QOS_DEFAULT) { return []; }
+    return [z64Ext(1 | EXT_M, priority)];
+}
+func priorityIn(exts: list[WireExt]): int {
+    match extWith(exts, FRAME_QOS) {
+        Some(x) => { return x.value & 7; }
+        None => { return QOS_DEFAULT; }
+    }
+}
+func has(exts: list[WireExt], id: int): bool {
+    match extWith(exts, id) {
+        Some(x) => { return true; }
+        None => { return false; }
+    }
+}
+
+pub safe func writeFrameHead(edits w: WireWriter, f: FrameHead): void {
+    let exts = priorityExts(f.priority);
+    w.u8(FRAME | (if (f.reliable) { 32 } else { 0 }) | moreFlag(exts));
+    w.zint(f.number);
+    w.exts(exts);
+}
+
+pub safe func writeTransport(edits w: WireWriter, m: TransportMessage): void {
+    match m {
+        TransportMessage.Greeting(i) => {
+            let sized = isLarge(i.resolution, i.batch);
+            w.u8(INIT | (if (i.isAck) { FLAG_A } else { 0 }) | (if (sized) { FLAG_S } else { 0 }) | moreFlag(i.exts));
+            w.u8(i.version);
+            writeIdWith(edits: w, i.id, i.role);
+            if (sized) {
+                w.u8(i.resolution);
+                w.u16le(i.batch);
+            }
+            if (i.isAck) { w.sized(i.cookie); }
+            w.exts(i.exts);
+        }
+        TransportMessage.Opening(o) => {
+            let seconds = o.lease % 1000 == 0;
+            w.u8(OPEN | (if (o.isAck) { FLAG_A } else { 0 }) | (if (seconds) { 64 } else { 0 }) | moreFlag(o.exts));
+            w.zint(if (seconds) { o.lease / 1000 } else { o.lease });
+            w.zint(o.firstNumber);
+            if (not o.isAck) { w.sized(o.cookie); }
+            w.exts(o.exts);
+        }
+        TransportMessage.Closing(c) => {
+            w.u8(CLOSE | (if (c.ofSession) { 32 } else { 0 }));
+            w.u8(c.reason);
+        }
+        TransportMessage.Alive => { w.u8(KEEP_ALIVE); }
+        TransportMessage.Messages(f) => { writeFrameHead(edits: w, f); }
+        TransportMessage.Part(p) => {
+            var exts = priorityExts(p.priority);
+            if (p.isFirst) { exts.push(unitExt(FRAGMENT_FIRST)); }
+            if (p.isDropped) { exts.push(unitExt(FRAGMENT_DROP)); }
+            w.u8(FRAGMENT | (if (p.reliable) { 32 } else { 0 }) | (if (p.more) { 64 } else { 0 }) | moreFlag(exts));
+            w.zint(p.number);
+            w.exts(exts);
+            w.raw(p.part);
+        }
+        TransportMessage.Admin => { throw ZenohError(E_ZENOH_PROTOCOL, "messages for administration are not sent"); }
+    }
+}
+
+## The next message of a batch. After the head of a frame, the reader is at the frame's first network message.
+pub safe func readTransport(edits r: WireReader): TransportMessage {
+    let header = r.u8();
+    let kind = header & 31;
+    if (kind == INIT) {
+        let isAck = (header & FLAG_A) != 0;
+        let version = r.u8();
+        let flags = r.u8();
+        if ((flags & 3) == 3) { throw ZenohError(E_ZENOH_PROTOCOL, "a node of no known kind"); }
+        let id = ZenohId(r.raw((flags >> 4) + 1));
+        var resolution = DEFAULT_RESOLUTION;
+        var batch = DEFAULT_BATCH;
+        if ((header & FLAG_S) != 0) {
+            resolution = r.u8() & 63;
+            batch = r.u16le();
+        }
+        var cookie = b"";
+        if (isAck) { cookie = r.sized(); }
+        let exts = r.exts(header);
+        # (none that this port does not negotiate is mandatory)
+        let left = unknownExts(exts, [], "a greeting");
+        let i = Init(isAck, version, flags & 3, id, resolution, batch, cookie, exts);
+        return TransportMessage.Greeting(i);
+    }
+    if (kind == OPEN) {
+        let isAck = (header & FLAG_A) != 0;
+        let written = r.bounded(0xFFFFFFFFFFFF);
+        let lease = if ((header & 64) != 0) { written * 1000 } else { written };
+        let first = r.bounded(0xFFFFFFFF);
+        var cookie = b"";
+        if (not isAck) { cookie = r.sized(); }
+        let exts = r.exts(header);
+        let left = unknownExts(exts, [], "an opening");
+        let o = Open(isAck, lease, first, cookie, exts);
+        return TransportMessage.Opening(o);
+    }
+    if (kind == CLOSE) {
+        let reason = r.u8();
+        let left = unknownExts(r.exts(header), [], "a closing");
+        let c = Close(reason, (header & 32) != 0);
+        return TransportMessage.Closing(c);
+    }
+    if (kind == KEEP_ALIVE) {
+        let left = unknownExts(r.exts(header), [], "a sign of life");
+        return TransportMessage.Alive;
+    }
+    if (kind == FRAME) {
+        let number = r.bounded(0xFFFFFFFF);
+        let exts = r.exts(header);
+        let left = unknownExts(exts, [FRAME_QOS], "a frame");
+        let f = FrameHead((header & 32) != 0, number, priorityIn(exts));
+        return TransportMessage.Messages(f);
+    }
+    if (kind == FRAGMENT) {
+        let number = r.bounded(0xFFFFFFFF);
+        let exts = r.exts(header);
+        let left = unknownExts(exts, [FRAME_QOS, FRAGMENT_FIRST, FRAGMENT_DROP], "a fragment");
+        let p = Fragment((header & 32) != 0, (header & 64) != 0, number, priorityIn(exts), has(exts, FRAGMENT_FIRST),
+            has(exts, FRAGMENT_DROP), r.rest());
+        return TransportMessage.Part(p);
+    }
+    if (kind == OAM) {
+        let id = r.bounded(0xFFFF);
+        let left = unknownExts(r.exts(header), [FRAME_QOS, 33], "a message for administration");
+        let encoding = header & 96;
+        if (encoding == 32) { let v = r.zint(); }
+        if (encoding == 64) { let v = r.sized(); }
+        return TransportMessage.Admin;
+    }
+    throw ZenohError(E_ZENOH_PROTOCOL, "there is no transport message " + kind.to_string() + " here");
+}

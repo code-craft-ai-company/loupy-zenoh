@@ -1,0 +1,442 @@
+@mode(host.dual)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+# Ports: commons/zenoh-protocol/src/network/mod.rs (partial)
+# Ports: commons/zenoh-protocol/src/network/push.rs
+# Ports: commons/zenoh-protocol/src/network/request.rs
+# Ports: commons/zenoh-protocol/src/network/response.rs
+# Ports: commons/zenoh-protocol/src/network/interest.rs
+# Ports: commons/zenoh-protocol/src/network/declare.rs
+# Ports: commons/zenoh-codec/src/network/mod.rs (partial)
+# Ports: commons/zenoh-codec/src/network/push.rs
+# Ports: commons/zenoh-codec/src/network/request.rs
+# Ports: commons/zenoh-codec/src/network/response.rs
+# Ports: commons/zenoh-codec/src/network/interest.rs
+# Ports: commons/zenoh-codec/src/network/declare.rs
+
+# The messages that go from node to node: data, queries and their answers, declarations, interests.
+
+from system.text import (toBytes);
+from zenoh.error import (ZenohError, E_ZENOH_PROTOCOL);
+from zenoh.protocol.body import (DataBody, QueryBody, ReplyBody, readData, readQuery, readReply, writeData, writeQuery,
+    writeReply);
+from zenoh.protocol.core import (QOS_BLOCK, QOS_DEFAULT, PRIORITY_CONTROL, WireExpr, ZenohId, exprFlags, readExpr,
+    writeExpr, writeIdWith);
+from zenoh.protocol.wire import (EXT_M, WireExt, WireReader, WireWriter, extWith, moreFlag, unknownExts, z64Ext, zbufExt);
+
+const INTEREST: int = 0x19;
+const RESPONSE_FINAL: int = 0x1a;
+const RESPONSE: int = 0x1b;
+const REQUEST: int = 0x1c;
+const PUSH: int = 0x1d;
+const DECLARE: int = 0x1e;
+const OAM: int = 0x1f;
+
+## Whether a header is of a message of this layer; those of the transport have lower numbers.
+pub func isNetworkHeader(header: int): bool { return (header & 31) >= INTEREST; }
+
+# Ids of extensions, with their encoding (32: a number, 64: sized bytes) and whether they are mandatory (16).
+const QOS: int = 33;
+const TIME: int = 66;
+const NODE: int = 51;
+const TARGET: int = 52;
+const BUDGET: int = 37;
+const TIMEOUT: int = 38;
+const RESPONDER: int = 67;
+const TIME_STACK: int = 71;
+
+## The quality of service of declarations and interests.
+pub const QOS_DECLARE: int = PRIORITY_CONTROL | QOS_BLOCK;
+
+func qosExts(qos: int): list[WireExt] {
+    if (qos == QOS_DEFAULT) { return []; }
+    return [z64Ext(1, qos)];
+}
+func numberIn(exts: list[WireExt], id: int, otherwise: int): int {
+    match extWith(exts, id) {
+        Some(x) => { return x.value; }
+        None => { return otherwise; }
+    }
+}
+
+pub class Push {
+    pub let key: WireExpr;
+    pub let qos: int;
+    pub let body: DataBody;
+    pub func constructor(key: WireExpr, qos: int, body: DataBody) {
+        self.key = key;
+        self.qos = qos;
+        self.body = body;
+    }
+}
+
+pub const TARGET_BEST_MATCHING: int = 0;
+pub const TARGET_ALL: int = 1;
+pub const TARGET_ALL_COMPLETE: int = 2;
+
+pub class Request {
+    pub let id: int;
+    pub let key: WireExpr;
+    pub let qos: int;
+    pub let target: int;
+    ## 0 for as many answers as there are.
+    pub let budget: int;
+    ## Milliseconds, 0 if not said.
+    pub let timeout: int;
+    pub let body: QueryBody;
+    pub func constructor(id: int, key: WireExpr, qos: int, target: int, budget: int, timeout: int, body: QueryBody) {
+        self.id = id;
+        self.key = key;
+        self.qos = qos;
+        self.target = target;
+        self.budget = budget;
+        self.timeout = timeout;
+        self.body = body;
+    }
+}
+
+pub class Response {
+    pub let request: int;
+    pub let key: WireExpr;
+    pub let qos: int;
+    ## Who answers: a node, and the number of its queryable.
+    pub let responder: ZenohId?;
+    pub let responderEntity: int;
+    pub let body: ReplyBody;
+    pub func constructor(request: int, key: WireExpr, qos: int, responder: ZenohId?, responderEntity: int, body: ReplyBody) {
+        self.request = request;
+        self.key = key;
+        self.qos = qos;
+        self.responder = responder;
+        self.responderEntity = responderEntity;
+        self.body = body;
+    }
+}
+
+## There are no more answers.
+pub class ResponseFinal {
+    pub let request: int;
+    pub let qos: int;
+    pub func constructor(request: int, qos: int) {
+        self.request = request;
+        self.qos = qos;
+    }
+}
+
+pub const MODE_FINAL: int = 0;
+pub const MODE_CURRENT: int = 1;
+pub const MODE_FUTURE: int = 2;
+pub const MODE_CURRENT_FUTURE: int = 3;
+
+pub const WANTS_KEYEXPRS: int = 1;
+pub const WANTS_SUBSCRIBERS: int = 2;
+pub const WANTS_QUERYABLES: int = 4;
+pub const WANTS_TOKENS: int = 8;
+pub const WANTS_AGGREGATE: int = 128;
+
+const RESTRICTED: int = 16;
+
+## A wish to be told of declarations: those that there are, those to come, or no more.
+pub class Interest {
+    pub let id: int;
+    pub let mode: int;
+    ## Of `WANTS_...`.
+    pub let wants: int;
+    ## Only of what matches this.
+    pub let key: WireExpr?;
+    pub func constructor(id: int, mode: int, wants: int, key: WireExpr?) {
+        self.id = id;
+        self.mode = mode;
+        self.wants = wants;
+        self.key = key;
+    }
+}
+
+pub const DECLARE_KEYEXPR: int = 0;
+pub const UNDECLARE_KEYEXPR: int = 1;
+pub const DECLARE_SUBSCRIBER: int = 2;
+pub const UNDECLARE_SUBSCRIBER: int = 3;
+pub const DECLARE_QUERYABLE: int = 4;
+pub const UNDECLARE_QUERYABLE: int = 5;
+pub const DECLARE_TOKEN: int = 6;
+pub const UNDECLARE_TOKEN: int = 7;
+## All that an interest wanted of what there is has been told.
+pub const DECLARE_FINAL: int = 0x1A;
+
+## An undeclaration's key expression, which it has only where its receiver may not know the number.
+const UNDECLARED_KEY: int = 0x5f;
+const QUERYABLE_INFO: int = 33;
+
+pub class Declare {
+    ## The interest that this answers; -1 if it does not.
+    pub let interest: int;
+    ## One of the constants above.
+    pub let kind: int;
+    pub let id: int;
+    pub let key: WireExpr?;
+    ## Of a queryable: whether it has all there is of its key expression, and how far away it is.
+    pub let complete: bool;
+    pub let distance: int;
+    pub func constructor(interest: int, kind: int, id: int, key: WireExpr?, complete: bool = false, distance: int = 0) {
+        self.interest = interest;
+        self.kind = kind;
+        self.id = id;
+        self.key = key;
+        self.complete = complete;
+        self.distance = distance;
+    }
+}
+
+pub enum NetworkMessage {
+    Data(Push),
+    Query(Request),
+    Answer(Response),
+    AnswersEnd(ResponseFinal),
+    Wish(Interest),
+    Declaration(Declare),
+    ## One for administration, which is only skipped.
+    Admin
+}
+
+pub func qosOfMessage(m: NetworkMessage): int {
+    match m {
+        NetworkMessage.Data(p) => { return p.qos; }
+        NetworkMessage.Query(q) => { return q.qos; }
+        NetworkMessage.Answer(a) => { return a.qos; }
+        NetworkMessage.AnswersEnd(e) => { return e.qos; }
+        NetworkMessage.Wish(i) => { return QOS_DECLARE; }
+        NetworkMessage.Declaration(d) => { return QOS_DECLARE; }
+        NetworkMessage.Admin => { return QOS_DEFAULT; }
+    }
+}
+
+safe func writeDeclare(edits w: WireWriter, d: Declare): void {
+    w.u8(DECLARE | 128 | (if (d.interest >= 0) { 32 } else { 0 }));
+    if (d.interest >= 0) { w.zint(d.interest); }
+    w.exts([z64Ext(1, QOS_DECLARE)]);
+    if (d.kind == DECLARE_FINAL) {
+        w.u8(DECLARE_FINAL);
+        return;
+    }
+    if ((d.kind & 1) == 1) {
+        var exts: list[WireExt] = [];
+        match d.key {
+            Some(k) => {
+                if (d.kind != UNDECLARE_KEYEXPR) {
+                    # (in this extension N is the lowest bit, M the next, and the suffix has no length)
+                    var x = WireWriter(32);
+                    x.u8(exprFlags(k) >> 5);
+                    x.zint(k.scope);
+                    if (k.suffix != "") { x.raw(toBytes(k.suffix)); }
+                    exts.push(zbufExt(15 | EXT_M, x.toBytes()));
+                }
+            }
+            None => {}
+        }
+        w.u8(d.kind | moreFlag(exts));
+        w.zint(d.id);
+        w.exts(exts);
+        return;
+    }
+    let key: WireExpr = d.key!;
+    var exts: list[WireExt] = [];
+    if (d.kind == DECLARE_QUERYABLE and (d.complete or d.distance != 0)) {
+        exts.push(z64Ext(1, (if (d.complete) { 1 } else { 0 }) | (d.distance << 8)));
+    }
+    var header = d.kind | exprFlags(key) | moreFlag(exts);
+    if (d.kind == DECLARE_KEYEXPR) { header = header & (255 - 64); }
+    w.u8(header);
+    w.zint(d.id);
+    writeExpr(edits: w, key);
+    w.exts(exts);
+}
+safe func readDeclare(edits r: WireReader, header: int): Declare {
+    var interest = 0 - 1;
+    if ((header & 32) != 0) { interest = r.bounded(0xFFFFFFFF); }
+    let left = unknownExts(r.exts(header), [QOS, TIME, NODE], "a declaration");
+    let h = r.u8();
+    let kind = h & 31;
+    if (kind == DECLARE_FINAL) {
+        let none = unknownExts(r.exts(h), [], "a declaration");
+        return Declare(interest, kind, 0, None);
+    }
+    if (kind > UNDECLARE_TOKEN) { throw ZenohError(E_ZENOH_PROTOCOL, "there is no declaration " + kind.to_string()); }
+    let id = r.bounded(0xFFFFFFFF);
+    if ((kind & 1) == 1) {
+        let exts = r.exts(h);
+        let none = unknownExts(exts, [UNDECLARED_KEY], "an undeclaration");
+        var key: WireExpr? = None;
+        match extWith(exts, UNDECLARED_KEY) {
+            Some(x) => {
+                var b = WireReader(x.data);
+                let flags = b.u8();
+                let scope = b.bounded(0xFFFF);
+                var suffix = "";
+                if ((flags & 1) != 0) { suffix = textIn(b.rest()); }
+                key = Some(WireExpr(scope, suffix, (flags & 2) != 0));
+            }
+            None => {}
+        }
+        return Declare(interest, kind, id, key);
+    }
+    # (what the sender declares a number for may begin with another number of the sender's)
+    let key = readExpr(edits: r, if (kind == DECLARE_KEYEXPR) { h | 64 } else { h });
+    let exts = r.exts(h);
+    var info = 0;
+    if (kind == DECLARE_QUERYABLE) {
+        let none = unknownExts(exts, [QUERYABLE_INFO], "a declaration");
+        info = numberIn(exts, QUERYABLE_INFO, 0);
+    } else {
+        let none = unknownExts(exts, [], "a declaration");
+    }
+    return Declare(interest, kind, id, Some(key), (info & 1) != 0, (info >> 8) & 0xFFFF);
+}
+func textIn(data: bytes): string {
+    try {
+        return data.decode();
+    } catch (Exception as e) {
+        throw ZenohError(E_ZENOH_PROTOCOL, "a text is not UTF-8");
+    }
+}
+
+pub safe func writeNetwork(edits w: WireWriter, m: NetworkMessage): void {
+    match m {
+        NetworkMessage.Data(p) => {
+            let exts = qosExts(p.qos);
+            w.u8(PUSH | exprFlags(p.key) | moreFlag(exts));
+            writeExpr(edits: w, p.key);
+            w.exts(exts);
+            writeData(edits: w, p.body);
+        }
+        NetworkMessage.Query(q) => {
+            var exts = qosExts(q.qos);
+            if (q.target != TARGET_BEST_MATCHING) { exts.push(z64Ext(4 | EXT_M, q.target)); }
+            if (q.budget > 0) { exts.push(z64Ext(5, q.budget)); }
+            if (q.timeout != 0) { exts.push(z64Ext(6, q.timeout)); }
+            w.u8(REQUEST | exprFlags(q.key) | moreFlag(exts));
+            w.zint(q.id);
+            writeExpr(edits: w, q.key);
+            w.exts(exts);
+            writeQuery(edits: w, q.body);
+        }
+        NetworkMessage.Answer(a) => {
+            var exts = qosExts(a.qos);
+            match a.responder {
+                Some(id) => {
+                    var x = WireWriter(32);
+                    writeIdWith(edits: x, id, 0);
+                    x.zint(a.responderEntity);
+                    exts.push(zbufExt(3, x.toBytes()));
+                }
+                None => {}
+            }
+            w.u8(RESPONSE | exprFlags(a.key) | moreFlag(exts));
+            w.zint(a.request);
+            writeExpr(edits: w, a.key);
+            w.exts(exts);
+            writeReply(edits: w, a.body);
+        }
+        NetworkMessage.AnswersEnd(e) => {
+            let exts = qosExts(e.qos);
+            w.u8(RESPONSE_FINAL | moreFlag(exts));
+            w.zint(e.request);
+            w.exts(exts);
+        }
+        NetworkMessage.Wish(i) => {
+            w.u8(INTEREST | 128 | (i.mode << 5));
+            w.zint(i.id);
+            if (i.mode != MODE_FINAL) {
+                match i.key {
+                    Some(k) => {
+                        w.u8(i.wants | RESTRICTED | exprFlags(k));
+                        writeExpr(edits: w, k);
+                    }
+                    None => { w.u8(i.wants); }
+                }
+            }
+            w.exts([z64Ext(1, QOS_DECLARE)]);
+        }
+        NetworkMessage.Declaration(d) => { writeDeclare(edits: w, d); }
+        NetworkMessage.Admin => { throw ZenohError(E_ZENOH_PROTOCOL, "messages for administration are not sent"); }
+    }
+}
+
+pub safe func readNetwork(edits r: WireReader): NetworkMessage {
+    let header = r.u8();
+    let kind = header & 31;
+    if (kind == PUSH) {
+        let key = readExpr(edits: r, header);
+        let exts = r.exts(header);
+        let left = unknownExts(exts, [QOS, TIME, NODE, TIME_STACK], "a push");
+        let body = readData(edits: r);
+        let p = Push(key, numberIn(exts, QOS, QOS_DEFAULT) & 255, body);
+        return NetworkMessage.Data(p);
+    }
+    if (kind == REQUEST) {
+        let id = r.bounded(0xFFFFFFFF);
+        let key = readExpr(edits: r, header);
+        let exts = r.exts(header);
+        let left = unknownExts(exts, [QOS, TIME, NODE, TARGET, BUDGET, TIMEOUT, TIME_STACK], "a request");
+        let target = numberIn(exts, TARGET, TARGET_BEST_MATCHING);
+        if (target < 0 or target > TARGET_ALL_COMPLETE) { throw ZenohError(E_ZENOH_PROTOCOL, "a request to no known target"); }
+        let body = readQuery(edits: r);
+        let q = Request(id, key, numberIn(exts, QOS, QOS_DEFAULT) & 255, target, numberIn(exts, BUDGET, 0),
+            numberIn(exts, TIMEOUT, 0), body);
+        return NetworkMessage.Query(q);
+    }
+    if (kind == RESPONSE) {
+        let request = r.bounded(0xFFFFFFFF);
+        let key = readExpr(edits: r, header);
+        let exts = r.exts(header);
+        let left = unknownExts(exts, [QOS, TIME, RESPONDER, TIME_STACK], "a response");
+        var responder: ZenohId? = None;
+        var entity = 0;
+        match extWith(exts, RESPONDER) {
+            Some(x) => {
+                var b = WireReader(x.data);
+                let size = (b.u8() >> 4) + 1;
+                responder = Some(ZenohId(b.raw(size)));
+                entity = b.bounded(0xFFFFFFFF);
+            }
+            None => {}
+        }
+        let body = readReply(edits: r);
+        let a = Response(request, key, numberIn(exts, QOS, QOS_DEFAULT) & 255, responder, entity, body);
+        return NetworkMessage.Answer(a);
+    }
+    if (kind == RESPONSE_FINAL) {
+        let request = r.bounded(0xFFFFFFFF);
+        let exts = r.exts(header);
+        let left = unknownExts(exts, [QOS, TIME], "the end of responses");
+        let e = ResponseFinal(request, numberIn(exts, QOS, QOS_DEFAULT) & 255);
+        return NetworkMessage.AnswersEnd(e);
+    }
+    if (kind == INTEREST) {
+        let id = r.bounded(0xFFFFFFFF);
+        let mode = (header >> 5) & 3;
+        var wants = 0;
+        var key: WireExpr? = None;
+        if (mode != MODE_FINAL) {
+            let options = r.u8();
+            wants = options & (WANTS_KEYEXPRS | WANTS_SUBSCRIBERS | WANTS_QUERYABLES | WANTS_TOKENS | WANTS_AGGREGATE);
+            if ((options & RESTRICTED) != 0) { key = Some(readExpr(edits: r, options)); }
+        }
+        let left = unknownExts(r.exts(header), [QOS, TIME, NODE], "an interest");
+        let i = Interest(id, mode, wants, key);
+        return NetworkMessage.Wish(i);
+    }
+    if (kind == DECLARE) {
+        let d = readDeclare(edits: r, header);
+        return NetworkMessage.Declaration(d);
+    }
+    if (kind == OAM) {
+        # its number, its extensions, and a body as the header's two middle bits say
+        let id = r.bounded(0xFFFF);
+        let left = unknownExts(r.exts(header), [QOS, TIME], "a message for administration");
+        let encoding = header & 96;
+        if (encoding == 32) { let v = r.zint(); }
+        if (encoding == 64) { let v = r.sized(); }
+        return NetworkMessage.Admin;
+    }
+    throw ZenohError(E_ZENOH_PROTOCOL, "there is no message " + kind.to_string());
+}

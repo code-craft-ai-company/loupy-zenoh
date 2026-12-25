@@ -1,0 +1,58 @@
+@mode(host.dual)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+# Ports: commons/zenoh-protocol/src/core/parameters.rs (partial)
+# Ports: zenoh/src/api/selector.rs (partial)
+
+# Selectors, such as `demo/**?limit=3;verbose`: a key expression, and parameters for who answers.
+
+from zenoh.keyexpr import (checkKeyexpr);
+
+pub struct Parameter {
+    pub let name: string;
+    pub let value: string;
+}
+
+## The parameters in `text`, in their order.
+pub func parametersOf(text: string): list[Parameter] {
+    var out: list[Parameter] = [];
+    for (part in text.split(";")) {
+        if (part != "") {
+            let at = part.indexOf("=");
+            if (at < 0) {
+                out.push(Parameter(name=part, value=""));
+            } else {
+                out.push(Parameter(name=part.substring(0, at), value=part.substring(at + 1, part.length())));
+            }
+        }
+    }
+    return out;
+}
+
+## The value of the first parameter with that name.
+pub func parameter(text: string, name: string): string? {
+    for (p in parametersOf(text)) { if (p.name == name) { return Some(p.value); } }
+    return None;
+}
+
+pub class Selector {
+    pub let key: string;
+    pub let parameters: string;
+    pub func constructor(key: string, parameters: string) {
+        self.key = checkKeyexpr(key);
+        self.parameters = parameters;
+    }
+    pub static func parse(text: string): Selector {
+        let at = text.indexOf("?");
+        if (at < 0) { return Selector(text, ""); }
+        return Selector(text.substring(0, at), text.substring(at + 1, text.length()));
+    }
+}
+
+## Whether answers may be for keys that the selector does not match.
+pub func acceptsAnyKey(parameters: string): bool {
+    match parameter(parameters, "_anyke") {
+        Some(v) => { return true; }
+        None => { return false; }
+    }
+}

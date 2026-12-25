@@ -1,0 +1,46 @@
+@mode(host.scripted)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+
+from debug.assert import (expect, expectEq);
+from zenoh.keyexpr import (Relation, canonized, isKeyexpr, joined, relationOf);
+from zenoh.parameters import (Selector, acceptsAnyKey, parameter);
+
+func test_canonical_forms() {
+    expectEq(canonized("hello/foo$*$*/bar"), "hello/foo$*/bar", "hello/foo$*$*/bar");
+    expectEq(canonized("hello/**/**/bye"), "hello/**/bye", "hello/**/**/bye");
+    expectEq(canonized("hello/**/**"), "hello/**", "hello/**/**");
+    expectEq(canonized("hello/$*/bye"), "hello/*/bye", "hello/$*/bye");
+    expectEq(canonized("hello/$*$*/bye"), "hello/*/bye", "hello/$*$*/bye");
+    expectEq(canonized("$*$*$*/hello/$*$*/bye/$*$*"), "*/hello/*/bye/*", "$*$*$*/hello/$*$*/bye/$*$*");
+    expectEq(canonized("hello/**/*"), "hello/*/**", "hello/**/*");
+    expectEq(canonized("a/**/*/**/*/b"), "a/*/*/**/b", "a/**/*/**/*/b");
+    expectEq(joined("a/**", "**/b"), "a/**/b", "a/**");
+}
+
+func test_what_is_no_key_expression() {
+    for (bad in ["", "/a", "a/", "a//b", "a/b/*$*", "a/b/$**", "a/b/**$*", "a/b/*$**", "a#b", "a?b", "a$b", "a/$", "ab*",
+            "a/**/**", "a/**/*", "a/$*", "a$*$*", "***"]) {
+        expect(not isKeyexpr(bad), bad);
+    }
+    for (good in ["a", "a/b", "*", "**", "*/**", "a/**/b", "a$*b", "a$*b$*", "@v/**", "ä/é"]) {
+        expect(isKeyexpr(good), good);
+    }
+}
+
+func test_relations() {
+    expect(relationOf("a/*", "b/c") == Relation.Disjoint, "disjoint");
+    expect(relationOf("a/*", "*/c") == Relation.Intersects, "intersects");
+    expect(relationOf("a/*", "a/c") == Relation.Includes, "includes");
+    expect(relationOf("a/*", "a/*") == Relation.Equals, "equals");
+}
+
+func test_selectors() {
+    let s = Selector.parse("demo/**?limit=3;verbose;x=a=b");
+    expectEq(s.key, "demo/**", "demo/**");
+    expectEq(parameter(s.parameters, "limit").unwrap_or("-"), "3", "limit");
+    expectEq(parameter(s.parameters, "verbose").unwrap_or("-"), "", "verbose");
+    expectEq(parameter(s.parameters, "x").unwrap_or("-"), "a=b", "x");
+    expectEq(parameter(s.parameters, "none").unwrap_or("-"), "-", "none");
+    expect(acceptsAnyKey("a;_anyke"), "any");
+    expect(not acceptsAnyKey("a"), "not any");
+}
