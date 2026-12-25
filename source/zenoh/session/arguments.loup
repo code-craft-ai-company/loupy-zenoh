@@ -1,0 +1,33 @@
+@mode(host.native)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+
+# How a program's arguments say what kind of session it is to open. The examples use it.
+
+from zenoh.error import (ZenohError, E_ZENOH_ARGUMENT);
+from zenoh.protocol.core import (PEER);
+from zenoh.router.node import (SCOUTING_ADDRESS);
+from zenoh.session.api import (SessionConfig);
+
+## `tcp/127.0.0.1:7447`: a client of the router there. `peer`: a peer, with `,listen=<locator>` and `,connect=<locator>` as often
+## as wanted, and `,scouting=<address>` for where to find others, nothing for not at all.
+pub func sessionConfigOf(text: string): SessionConfig {
+    let parts = text.split(",");
+    if (parts[0] != "peer") { return SessionConfig(connect=[text]); }
+    var listen: list[string] = [];
+    var connect: list[string] = [];
+    var scouting = SCOUTING_ADDRESS;
+    for (i in 1..parts.length()) {
+        let p = parts[i];
+        if (p.startsWith("listen=")) {
+            listen.push(p.substring(7, p.length()));
+        } else if (p.startsWith("connect=")) {
+            connect.push(p.substring(8, p.length()));
+        } else if (p.startsWith("scouting=")) {
+            scouting = p.substring(9, p.length());
+        } else {
+            throw ZenohError(E_ZENOH_ARGUMENT, "'" + p + "' is not listen=<locator>, connect=<locator> or scouting=<address>");
+        }
+    }
+    return SessionConfig(mode=PEER, connect=connect, listen=if (listen.length() == 0) { ["tcp/[::]:0"] } else { listen },
+        scouting=scouting);
+}

@@ -8,7 +8,7 @@
 # Ports: zenoh/src/api/query.rs (partial)
 # Ports: zenoh/src/api/liveliness.rs (partial)
 
-# A client's session with a router.
+# A program's session: as a client, with a router; or as a peer, with other peers and routers.
 #
 #     let session = await openSession(SessionConfig(connect=["tcp/127.0.0.1:7447"]));
 #     await group {
@@ -25,24 +25,32 @@ from zenoh.net.node_id import (randomId);
 from zenoh.net.signal import (Inbox, Signal);
 from zenoh.parameters import (Selector);
 from zenoh.protocol.body import (CONSOLIDATION_AUTO, DataBody, Value);
-from zenoh.protocol.core import (CLIENT, Encoding, Qos, Timestamp, ZenohId, qosBits);
+from zenoh.protocol.core import (CLIENT, Encoding, PEER, Qos, Timestamp, ZenohId, qosBits);
 from zenoh.protocol.network import (NetworkMessage, TARGET_BEST_MATCHING);
 from zenoh.protocol.wire import (NOTHING);
 from zenoh.protocol.transport import (CLOSE_GENERIC, CLOSE_INVALID);
+from zenoh.router.node import (Crowd, Node, NodeConfig, SCOUTING_ADDRESS);
 from zenoh.session.core import (EVERYONE, SessionCore);
 from zenoh.session.types import (Delivery, Question, Reply, Sample);
 from zenoh.transport.link import (LinkConfig, LinkEvent);
 
 pub struct SessionConfig {
-    ## Routers' locators: the first that answers is taken.
-    pub let connect: list[string] = ["tcp/127.0.0.1:7447"];
+    ## CLIENT or PEER.
+    pub let mode: int = CLIENT;
+    ## Locators. A client takes the first router that answers, and tries tcp/127.0.0.1:7447 when none is given. A peer connects to
+    ## all of them, which can be peers and routers, and finds others through them.
+    pub let connect: list[string] = [];
+    ## Where a peer listens for others.
+    pub let listen: list[string] = ["tcp/[::]:0"];
     ## This session's id, in hexadecimal; "" for a new one.
     pub let id: string = "";
+    ## Where peers find each other on the local network, "" for not at all.
+    pub let scouting: string = SCOUTING_ADDRESS;
     ## Milliseconds of silence after which the router may think this session gone.
     pub let lease: int = 10000;
     ## Milliseconds that connecting to one locator may take.
     pub let connectTimeout: int = 10000;
-    ## Connect again when the connection is lost, and declare everything again.
+    ## Connect again when the connection is lost, and declare everything again. (A peer always does.)
     pub let reconnect: bool = true;
     ## So many samples, queries or answers may wait for the program. When there are more, nothing is read from the router
     ## until it has taken some.
@@ -91,17 +99,25 @@ pub class GetOptions {
 pub class Session {
     pub let config: SessionConfig;
     let _core: SessionCore;
-    var _connection: Connection;
+    # A client has a connection, a peer has a node with all of its connections.
+    var _link: Connection?;
+    var _node: Node?;
+    # Until when the first messages wait for the connections of a peer.
+    var _patience: int;
+    var _scoutingUntil: int;
     var _closing: bool;
     var _over: bool;
     let _samples: dict[int, Inbox[Sample]];
     let _questions: dict[int, Inbox[Question]];
     let _replies: dict[int, Inbox[Reply]];
 
-    pub func constructor(config: SessionConfig, id: ZenohId, connection: Connection) {
+    pub func constructor(config: SessionConfig, id: ZenohId, connection: Connection?) {
         self.config = config;
         self._core = SessionCore(id);
-        self._connection = connection;
+        self._link = connection;
+        self._node = None;
+        self._patience = 0;
+        self._scoutingUntil = 0;
         self._closing = false;
         self._over = false;
         self._samples = {};
@@ -110,16 +126,59 @@ pub class Session {
     }
 
     pub func id(): ZenohId { return self._core.id; }
-    pub func isConnected(): bool { return self._core.isConnected(); }
+    ## Whether there is a router; for a peer, whether there is any other node.
+    pub func isConnected(): bool {
+        match self._node {
+            Some(n) => { return n.nodeCount() > 0; }
+            None => { return self._core.isConnected(); }
+        }
+    }
+    ## Where others can reach this session, if it is a peer.
+    pub func locators(): list[string] {
+        match self._node { Some(n) => { return n.locators(); }, None => { return []; } }
+    }
+    pub safe modifier func _becomePeer(): void {
+        let c = self.config;
+        let n = Node(NodeConfig(id=self._core.id, role=PEER, listen=c.listen, connect=c.connect, lease=c.lease,
+            scouting=c.scouting),
+            func(line: string): void {}, Some(self._core), func(): void { safe { self._tell(); } },
+            async func(from_: Connection): Task[void] { await self._roomForMore(from_); });
+        self._node = Some(n);
+        self._patience = nowMs() + 500;
+        # (whoever is asked needs some time to answer)
+        self._scoutingUntil = if (c.scouting == "") { 0 } else { nowMs() + 300 };
+        let core = self._core;
+        core.connected();
+        n.listen();
+    }
+    ## Wait until a peer is connected to those that it was told of, and knows what they have, or half a second after it was
+    ## opened: what is sent before would not reach them. `put`, `delete` and `get` do this.
+    pub async func ready(): Task[void] {
+        match self._node {
+            Some(n) => {
+                while (nowMs() < self._patience and (nowMs() < self._scoutingUntil or not n.isReady()) and not self._closing) {
+                    await sleep(Duration.milliseconds(5));
+                }
+            }
+            None => {}
+        }
+    }
     pub func isClosed(): bool { return self._closing or self._over; }
 
     func _open(): void { if (self.isClosed()) { throw ZenohError(E_ZENOH_CLOSED, "the session is closed"); } }
 
     # What the core has to say goes out, and to the program.
-    pub safe modifier func _pump(): void {
+    # (Connections of a peer with too much to send for a message that must not be dropped are returned.)
+    pub safe modifier func _pump(): list[Crowd] {
         let core = self._core;
-        let c = self._connection;
-        for (m in core.takeMessages()) { c.send(m); }
+        var crowded: list[Crowd] = [];
+        match self._node {
+            Some(n) => { crowded = n.settle(); }
+            None => {
+                let c: Connection = self._link!;
+                for (m in core.takeMessages()) { c.send(m); }
+            }
+        }
         for (d in core.takeDeliveries()) {
             match d {
                 Delivery.ToSubscriber(id, s) => {
@@ -149,7 +208,17 @@ pub class Session {
                 }
             }
         }
-        if (core.hasOutput()) { self._pump(); }
+        if (core.hasOutput()) { for (x in self._pump()) { crowded.push(x); } }
+        return crowded;
+    }
+    safe modifier func _tell(): void { let crowded = self._pump(); }
+    async func _pumpAndWait(): Task[void] {
+        var crowded: list[Crowd] = [];
+        safe { crowded = self._pump(); }
+        match self._node {
+            Some(n) => { for (x in crowded) { await n._waitFor(x); } }
+            None => {}
+        }
     }
 
     # ---- data ----
@@ -164,18 +233,27 @@ pub class Session {
     ## (`key` was checked.)
     pub async func _data(key: string, body: DataBody, options: PutOptions): Task[void] {
         self._open();
+        await self.ready();
         let bits = qosBits(options.qos);
         if (options.qos.block) { await self._roomFor(bits); }
         let core = self._core;
-        safe {
-            core.put(key, body, bits, options.whom);
-            self._pump();
-        }
+        safe { core.put(key, body, bits, options.whom); }
+        await self._pumpAndWait();
     }
+    # (A peer waits after it has sent: it is known only then to whom.)
     async func _roomFor(bits: int): Task[void] {
-        while (self._core.isConnected() and self._connection.isCrowded(bits)) {
-            let c = self._connection;
-            await c.waitWritten();
+        var more = true;
+        while (more) {
+            more = false;
+            match self._link {
+                Some(c) => {
+                    if (self._core.isConnected() and c.isCrowded(bits)) {
+                        await c.waitWritten();
+                        more = true;
+                    }
+                }
+                None => {}
+            }
         }
     }
 
@@ -185,7 +263,7 @@ pub class Session {
         let core = self._core;
         let k = checkKeyexpr(key);
         core.declareKeyexpr(k);
-        self._pump();
+        self._tell();
         return Publisher(self, k, options);
     }
     ## Samples for all keys that match, from others and from this session.
@@ -198,7 +276,7 @@ pub class Session {
     safe modifier func _subscriber(id: int, key: string, ofTokens: bool): Subscriber {
         let inbox: Inbox[Sample] = Inbox(self.config.waiting);
         self._samples.set(id, inbox);
-        self._pump();
+        self._tell();
         return Subscriber(self, id, key, inbox, ofTokens);
     }
     pub safe modifier func _undeclareSubscriber(id: int, ofTokens: bool): void {
@@ -208,7 +286,7 @@ pub class Session {
             Some(inbox) => { inbox.close(); }
             None => {}
         }
-        self._pump();
+        self._tell();
     }
 
     # ---- queries ----
@@ -223,7 +301,7 @@ pub class Session {
     safe modifier func _queryable(id: int, key: string): Queryable {
         let inbox: Inbox[Question] = Inbox(self.config.waiting);
         self._questions.set(id, inbox);
-        self._pump();
+        self._tell();
         return Queryable(self, id, key, inbox);
     }
     pub safe modifier func _undeclareQueryable(id: int): void {
@@ -243,12 +321,13 @@ pub class Session {
             }
             None => {}
         }
-        self._pump();
+        self._tell();
     }
     ## Ask: `selector` is a key expression, with parameters after a `?` if there are any.
     pub async func get(selector: string, options: GetOptions = GetOptions()): Task[Replies] {
         self._open();
         let s = Selector.parse(selector);
+        await self.ready();
         let bits = qosBits(options.qos);
         if (options.qos.block) { await self._roomFor(bits); }
         let core = self._core;
@@ -261,7 +340,7 @@ pub class Session {
     safe modifier func _asked(id: int): Replies {
         let inbox: Inbox[Reply] = Inbox(self.config.waiting);
         self._replies.set(id, inbox);
-        self._pump();
+        self._tell();
         return Replies(self, id, inbox);
     }
     pub safe modifier func _forgetQuery(id: int): void {
@@ -276,20 +355,18 @@ pub class Session {
         let k = checkKeyexpr(key);
         await self._roomFor(8 | 5);
         let core = self._core;
-        safe {
-            core.answer(handle, k, body);
-            self._pump();
-        }
+        safe { core.answer(handle, k, body); }
+        await self._pumpAndWait();
     }
     pub safe func _fail(handle: int, v: Value): void {
         let core = self._core;
         core.fail(handle, v);
-        self._pump();
+        self._tell();
     }
     pub safe func _finish(handle: int): void {
         let core = self._core;
         core.finish(handle);
-        self._pump();
+        self._tell();
     }
 
     # ---- liveliness ----
@@ -299,13 +376,13 @@ pub class Session {
         self._open();
         let core = self._core;
         let id = core.declareToken(key);
-        self._pump();
+        self._tell();
         return LivelinessToken(self, id, checkKeyexpr(key));
     }
     pub safe func _undeclareToken(id: int): void {
         let core = self._core;
         core.undeclareToken(id);
-        self._pump();
+        self._tell();
     }
     ## Tokens that come, as samples that are put, and that go, as deletes. With `history`, those that there are come first.
     pub safe func declareLivelinessSubscriber(key: string, history: bool = false): Subscriber {
@@ -326,8 +403,16 @@ pub class Session {
     ## Does all of the session's work, and returns when it is closed; to be spawned. With `reconnect` false it also returns
     ## when the connection is lost: the session is closed then.
     pub async func run(): Task[void] {
+        match self._node {
+            Some(n) => {
+                await n.run();
+                safe { self._end(); }
+                return;
+            }
+            None => {}
+        }
         while (not self._over) {
-            let c = self._connection;
+            let c: Connection = self._link!;
             await group {
                 spawn self._read(c);
                 spawn c.writeAll();
@@ -338,7 +423,7 @@ pub class Session {
             safe {
                 let core = self._core;
                 core.disconnected();
-                self._pump();
+                self._tell();
             }
             if (self._closing or not self.config.reconnect) { safe { self._end(); } } else { await self._again(); }
         }
@@ -352,7 +437,7 @@ pub class Session {
         }
     }
     # The program has to take what came before more is read. The router's silence does not count then.
-    async func _roomForMore(c: Connection): Task[void] {
+    pub async func _roomForMore(c: Connection): Task[void] {
         for (inbox in self._samples.values()) {
             if (inbox.isFull()) { await c.pausedWhile(inbox.waitRoom()); }
         }
@@ -376,10 +461,11 @@ pub class Session {
                         c.close(CLOSE_INVALID);
                     }
                 }
+                LinkEvent.Met(id, role) => {}
                 LinkEvent.Down(why) => {}
             }
         }
-        self._pump();
+        self._tell();
     }
     async func _watchQueries(c: Connection): Task[void] {
         let core = self._core;
@@ -387,11 +473,11 @@ pub class Session {
             await sleep(Duration.milliseconds(50));
             safe {
                 core.tick(nowMs());
-                self._pump();
+                self._tell();
             }
         }
     }
-    safe modifier func _connectWith(c: Connection): void { self._connection = c; }
+    safe modifier func _connectWith(c: Connection): void { self._link = Some(c); }
     # Connect again, as often as it takes.
     async func _again(): Task[void] {
         var pause = 1000;
@@ -407,7 +493,7 @@ pub class Session {
                     await sleep(Duration.milliseconds(50));
                     safe {
                         core.tick(nowMs());
-                        self._pump();
+                        self._tell();
                     }
                 }
                 if (pause < 4000) { pause = pause * 2; }
@@ -432,8 +518,8 @@ pub class Session {
         self._closing = true;
         # (the reader may be waiting for room in one of them)
         self._closeInboxes();
-        let c = self._connection;
-        c.closeWhenWritten(CLOSE_GENERIC);
+        match self._node { Some(n) => { n.stop(); }, None => {} }
+        match self._link { Some(c) => { c.closeWhenWritten(CLOSE_GENERIC); }, None => {} }
     }
 }
 
@@ -451,11 +537,10 @@ async func openedLink(c: Connection, timeout: int): Task[void] {
     }
 }
 async func connectToOne(config: SessionConfig, id: ZenohId): Task[Connection] {
-    if (config.connect.length() == 0) { throw ZenohError(E_ZENOH_ARGUMENT, "no router to connect to"); }
     var failures: list[string] = [];
-    for (locator in config.connect) {
+    for (locator in if (config.connect.length() == 0) { ["tcp/127.0.0.1:7447"] } else { config.connect }) {
         try {
-            let c = await dial(locator, LinkConfig(id, CLIENT, config.lease));
+            let c = await dial(locator, LinkConfig(id, CLIENT, config.lease), config.connectTimeout);
             await openedLink(c, config.connectTimeout);
             return c;
         } catch (Exception as e) {
@@ -465,11 +550,17 @@ async func connectToOne(config: SessionConfig, id: ZenohId): Task[Connection] {
     throw ZenohError(E_ZENOH_CONNECT, failures.join("; "));
 }
 
-## Connect to a router. Then `session.run()` must be spawned for anything to happen.
+## Open a session: a client's is connected to a router then. `session.run()` must be spawned for anything to happen.
 pub async func openSession(config: SessionConfig = SessionConfig()): Task[Session] {
     let id = if (config.id == "") { randomId() } else { ZenohId.parse(config.id) };
-    let c = await connectToOne(config, id);
-    return Session(config, id, c);
+    if (config.mode == CLIENT) {
+        let c = await connectToOne(config, id);
+        return Session(config, id, Some(c));
+    }
+    if (config.mode != PEER) { throw ZenohError(E_ZENOH_ARGUMENT, "a session is a client or a peer"); }
+    let s = Session(config, id, None);
+    safe { s._becomePeer(); }
+    return s;
 }
 
 pub class Publisher {

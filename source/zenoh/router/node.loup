@@ -1,0 +1,557 @@
+@mode(host.native)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+# Ports: zenoh/src/net/runtime/orchestrator.rs (partial)
+# Ports: io/zenoh-transport/src/unicast/manager.rs (partial)
+
+# A router, or what a program's session has inside when it is a peer: listens, connects to others, and carries messages between
+# all that it is connected to.
+
+from core.time import (Duration, sleep);
+from net.addressing import (SocketAddr);
+from net.tcp import (Endpoint, Listener, ListenOptions, Stream, listenAt);
+from system.time import (monotonicNs, realtimeNs);
+from zenoh.net.connection import (Connection, dial, nowMs);
+from zenoh.net.interfaces import (ownAddresses);
+from zenoh.net.locator import (addressOf);
+from zenoh.net.scouting import (answerScouts, scout);
+from zenoh.net.socket_options import (sendAtOnce);
+from zenoh.protocol.core import (CLIENT, PEER, PROTOCOL_VERSION, QOS_BLOCK, ROUTER, ZenohId, roleName);
+from zenoh.protocol.network import (qosOfMessage);
+from zenoh.protocol.scouting import (Hello);
+from zenoh.protocol.transport import (CLOSE_GENERIC, CLOSE_INVALID, CLOSE_MAX_LINKS, CLOSE_MAX_SESSIONS, CLOSE_UNRESPONSIVE);
+from zenoh.router.clock import (ntpTime);
+from zenoh.router.gossip import (Found);
+from zenoh.router.graph import (idIsBefore);
+from zenoh.router.tables import (Tables);
+from zenoh.session.core import (SessionCore);
+from zenoh.transport.link import (LinkConfig, LinkEvent);
+
+## Where Zenoh's nodes look for each other.
+pub const SCOUTING_ADDRESS: string = "224.0.0.224:7446";
+
+pub class NodeConfig {
+    pub let id: ZenohId;
+    ## ROUTER or PEER.
+    pub let role: int;
+    pub let listen: list[string];
+    ## Where other nodes are: this one connects to all of them, and again when a connection is lost.
+    pub let connect: list[string];
+    ## Milliseconds of silence after which others may think this node gone.
+    pub let lease: int;
+    pub let maxSessions: int;
+    ## Milliseconds in which a connection must have become a session.
+    pub let acceptTimeout: int;
+    ## A face that takes nothing for so many milliseconds, while a message waits that must not be dropped, is given up. Zenoh's
+    ## clients give up their connection when they have to wait for 5 seconds: the router has to do it before them.
+    pub let blockTimeout: int;
+    ## The group of addresses at which nodes find each other on the local network, "" for not to be found and not to look.
+    pub let scouting: string;
+    ## As a peer: connect to the peers and routers that the others tell of, or that are found.
+    pub let autoconnect: bool;
+    pub func constructor(id: ZenohId, role: int = ROUTER, listen: list[string] = ["tcp/[::]:7447"], connect: list[string] = [],
+            lease: int = 10000, maxSessions: int = 1000, acceptTimeout: int = 10000, blockTimeout: int = 4000,
+            autoconnect: bool = true, scouting: string = SCOUTING_ADDRESS) {
+        self.id = id;
+        self.role = role;
+        self.listen = listen;
+        self.connect = connect;
+        self.lease = lease;
+        self.maxSessions = maxSessions;
+        self.acceptTimeout = acceptTimeout;
+        self.blockTimeout = blockTimeout;
+        self.autoconnect = autoconnect;
+        self.scouting = scouting;
+    }
+}
+
+# A connection, and the face that it is in the tables; 0 until it is one.
+class Client {
+    pub let connection: Connection;
+    # Whether this side made the connection, and the locator that it had for that, "" for none.
+    pub let opened: bool;
+    pub let locator: string;
+    pub var face: int;
+    # Who is at the other side, once it has said so.
+    pub var name: string;
+    pub func constructor(connection: Connection, opened: bool, locator: string) {
+        self.connection = connection;
+        self.opened = opened;
+        self.locator = locator;
+        self.face = 0;
+        self.name = "";
+    }
+    pub safe modifier func become(face: int): void { self.face = face; }
+    pub safe modifier func met(name: string): void { self.name = name; }
+}
+# One that wants to be let in while this node is asking the same node to be let in there.
+class Held {
+    pub let client: Client;
+    pub let id: ZenohId;
+    pub let role: int;
+    pub func constructor(client: Client, id: ZenohId, role: int) {
+        self.client = client;
+        self.id = id;
+        self.role = role;
+    }
+}
+# Ends `run`.
+class Stopped : Exception {
+    pub func constructor() { self.message = "stopped"; }
+}
+
+pub class Node {
+    pub let config: NodeConfig;
+    let _tables: Tables;
+    let _clients: dict[int, Client];
+    let _log: func(string): void;
+    # The program's own session, if it is a peer: a client like others, but for the connection. What is there for it is told
+    # by a call of `_onLocal`, and nothing more is read for it from a connection until `_localRoom` returns.
+    let _core: SessionCore?;
+    let _onLocal: func(): void;
+    let _localRoom: func(Connection): Task[void];
+    let _localFace: int;
+    # Who is being asked to let this node in.
+    let _asking: dict[string, bool];
+    var _held: list[Held];
+    # Peers and routers that answered.
+    var _scouted: list[Found];
+    # The peers that were heard of, to which it is connecting.
+    let _trying: dict[string, bool];
+    # The locators to connect to for which the first attempt is over.
+    let _tried: dict[string, bool];
+    let _listeners: list[Listener];
+    let _locators: list[string];
+    var _stopping: bool;
+
+    pub safe func constructor(config: NodeConfig, log: func(string): void, core: SessionCore?, onLocal: func(): void,
+            localRoom: func(Connection): Task[void]) {
+        self.config = config;
+        self._log = log;
+        self._clients = {};
+        self._core = core;
+        self._onLocal = onLocal;
+        self._localRoom = localRoom;
+        self._asking = {};
+        self._held = [];
+        self._tried = {};
+        self._trying = {};
+        self._scouted = [];
+        self._listeners = [];
+        self._locators = [];
+        self._stopping = false;
+        let t = Tables(config.id, config.role);
+        self._localFace = if (core == None) { 0 } else { t.addFace(config.id, CLIENT) };
+        self._tables = t;
+    }
+
+    ## Listen; `run` accepts the connections. An exception if a locator cannot be listened on.
+    pub safe modifier func listen(): void {
+        for (locator in self.config.listen) {
+            let l = listenOn(locator);
+            self._listeners.push(l);
+            match l.localEndpoint() { Endpoint.Tcp(a) => { self._log("listening on tcp/" + a.toString()); }, _ => {} }
+            for (x in locatorsOf(l)) { self._locators.push(x); }
+        }
+        let t = self._tables;
+        t.setLocators(self._locators);
+    }
+    ## Where others can reach this node.
+    pub func locators(): list[string] { return self._locators; }
+    ## Serve who connects, and connect to others, until `stop`.
+    pub async func run(): Task[void] {
+        try {
+            await group {
+                for (l in self._listeners) { spawn self._accept(l); }
+                for (locator in self.config.connect) { spawn self._keepConnected(locator); }
+                spawn self._watch();
+                spawn self._untilStopped();
+                if (self.config.role == PEER and self.config.autoconnect) { spawn self._connectToFound(); }
+                if (self.config.scouting != "") {
+                    spawn self._beFound();
+                    if (self.config.role == PEER and self.config.autoconnect) { spawn self._look(); }
+                }
+            }
+        } catch (Stopped as e) {}
+        for (l in self._listeners) { l.close(); }
+    }
+    ## Close all connections when what waits is written; `run` returns then.
+    pub safe modifier func stop(): void {
+        self._stopping = true;
+        for (c in self._clients.values()) { c.connection.closeWhenWritten(CLOSE_GENERIC); }
+    }
+    async func _untilStopped(): Task[void] {
+        while (not self._stopping) { await sleep(Duration.milliseconds(20)); }
+        let until = nowMs() + 2000;
+        while (self._clients.length() > 0 and nowMs() < until) { await sleep(Duration.milliseconds(5)); }
+        throw Stopped();
+    }
+    ## Whether each of the nodes to connect to was tried, and has told what it has.
+    pub func isReady(): bool {
+        for (l in self.config.connect) { if (not self._tried.contains(l)) { return false; } }
+        return self._trying.length() == 0 and self._scouted.length() == 0 and self._tables.isSettled();
+    }
+    pub func nodeCount(): int { return self._clients.length(); }
+
+    # ---- connecting ----
+
+    # Connect to a node, and serve it until the connection ends. The node that was there, "" for none.
+    async func _connectTo(locator: string, timeout: int): Task[string] {
+        let link = LinkConfig(self.config.id, self.config.role, self.config.lease, asks=true);
+        let connection = await dial(locator, link, timeout);
+        let c = Client(connection, true, locator);
+        await self._serve(c);
+        return c.name;
+    }
+    async func _keepConnected(locator: string): Task[void] {
+        var pause = 1000;
+        var said = "";
+        while (not self._stopping) {
+            var name = "";
+            let begun = nowMs();
+            try {
+                name = await self._connectTo(locator, self.config.acceptTimeout);
+            } catch (CancellationError as e) {
+                throw e;
+            } catch (Exception as e) {
+                if (e.message != said) { self._log("cannot connect to " + locator + ": " + e.message); }
+                said = e.message;
+            }
+            safe { self._wasTried(locator); }
+            # (it may be connected already, in another way)
+            while (name != "" and self._tables.hasName(name)) { await sleep(Duration.milliseconds(200)); }
+            if (nowMs() - begun > 5000) {
+                pause = 1000;
+                said = "";
+            }
+            await sleep(Duration.milliseconds(pause));
+            if (pause < 4000) { pause = pause * 2; }
+        }
+    }
+    safe modifier func _wasTried(locator: string): void { self._tried.set(locator, true); }
+
+    # Neither can be done everywhere: without it, nodes have to be told of each other.
+    async func _beFound(): Task[void] {
+        if (self._locators.length() == 0) { return; }
+        try {
+            let own = Hello(PROTOCOL_VERSION, self.config.role, self.config.id, self._locators);
+            await answerScouts(SocketAddr.parse(self.config.scouting), self._interfaces(), own);
+        } catch (CancellationError as e) {
+            throw e;
+        } catch (Exception as e) {
+            self._log("cannot be found by scouting: " + e.message);
+        }
+    }
+    async func _look(): Task[void] {
+        try {
+            await scout(SocketAddr.parse(self.config.scouting), self._interfaces(), self.config.id, (1 << ROUTER) | (1 << PEER),
+                func(h: Hello): void { safe { self._scouted.push(Found(h.id, h.role, h.locators)); } });
+        } catch (CancellationError as e) {
+            throw e;
+        } catch (Exception as e) {
+            self._log("cannot look for others: " + e.message);
+        }
+    }
+    func _interfaces(): list[string] { return if (self._listeners.length() == 0) { [] } else { ownAddresses(self._listeners[0].osHandle()) }; }
+
+    # Peers that were heard of.
+    async func _connectToFound(): Task[void] {
+        await group {
+            while (true) {
+                await sleep(Duration.milliseconds(20));
+                var found: list[Found] = [];
+                safe { found = self._takeFound(); }
+                for (f in found) {
+                    let name = f.id.text();
+                    if (not self._trying.contains(name) and not self._isThere(name)) {
+                        safe { self._try(name, true); }
+                        spawn self._tryFound(f);
+                    }
+                }
+            }
+        }
+    }
+    safe modifier func _takeFound(): list[Found] {
+        let out = self._scouted;
+        self._scouted = [];
+        for (f in self._tables.takeFound()) { out.push(f); }
+        return out;
+    }
+    func _isThere(name: string): bool { return self._tables.hasName(name) or self._asking.contains(name); }
+    safe modifier func _try(name: string, on: bool): void {
+        if (on) { self._trying.set(name, true); } else { let old = self._trying.remove(name); }
+    }
+    async func _tryFound(f: Found): Task[void] {
+        let name = f.id.text();
+        # (both sides hear of each other at the same time: better that one of them is first)
+        await sleep(Duration.milliseconds(monotonicNs() / 1000 % 100));
+        for (locator in f.locators) {
+            if (not self._isThere(name)) {
+                try {
+                    let there = await self._connectTo(locator, 3000);
+                } catch (CancellationError as e) {
+                    throw e;
+                } catch (Exception as e) {
+                    self._log("cannot connect to " + roleName(f.role) + " " + name + " at " + locator + ": " + e.message);
+                }
+            }
+        }
+        safe { self._try(name, false); }
+    }
+
+    # ---- serving ----
+
+    async func _accept(l: Listener): Task[void] {
+        await group {
+            while (true) {
+                try {
+                    let s = await l.accept();
+                    sendAtOnce(s);
+                    let link = LinkConfig(self.config.id, self.config.role, self.config.lease);
+                    spawn self._serve(Client(Connection(s, link, false), false, ""));
+                } catch (IoError as e) {
+                    # (such as too many open files)
+                    self._log("cannot accept a connection: " + e.message);
+                    await sleep(Duration.milliseconds(100));
+                }
+            }
+        }
+    }
+    async func _watch(): Task[void] {
+        let t = self._tables;
+        while (true) {
+            await sleep(Duration.milliseconds(50));
+            safe {
+                t.setTime(nowMs(), ntpTime(realtimeNs()));
+                t.tick();
+                match self._core { Some(core) => { core.tick(nowMs()); }, None => {} }
+                let crowded = self._distribute();
+            }
+        }
+    }
+
+    async func _serve(c: Client): Task[void] {
+        try {
+            await group {
+                spawn self._read(c);
+                spawn c.connection.writeAll();
+                spawn c.connection.watch();
+                spawn self._mustOpen(c);
+            }
+        } catch (CancellationError as e) {
+            c.connection.release();
+            throw e;
+        } catch (Exception as e) {
+            self._log("a connection failed: " + e.message);
+        }
+        c.connection.release();
+        safe {
+            if (c.opened and c.face == 0) { self._asked(c.name); }
+            if (c.face > 0) { self._leave(c.face); }
+        }
+    }
+    safe modifier func _leave(face: int): void {
+        let t = self._tables;
+        let gone = self._clients.remove(face);
+        t.setTime(nowMs(), ntpTime(realtimeNs()));
+        t.removeFace(face);
+        let crowded = self._distribute();
+    }
+    async func _mustOpen(c: Client): Task[void] {
+        let until = nowMs() + self.config.acceptTimeout;
+        while (c.face == 0 and not c.connection.link.isDown()) {
+            await sleep(Duration.milliseconds(100));
+            if (nowMs() > until and c.face == 0) {
+                safe { c.connection.close(CLOSE_GENERIC); }
+                return;
+            }
+        }
+    }
+    async func _read(c: Client): Task[void] {
+        while (await c.connection.readSome()) {
+            var crowded: list[Crowd] = [];
+            safe { crowded = self._events(c); }
+            for (x in crowded) { await c.connection.pausedWhile(self._waitFor(x)); }
+            if (self._localFace > 0) { await self._localRoom(c.connection); }
+        }
+        safe { let last = self._events(c); }
+    }
+    safe modifier func _events(c: Client): list[Crowd] {
+        let t = self._tables;
+        let l = c.connection.link;
+        t.setTime(nowMs(), ntpTime(realtimeNs()));
+        for (e in l.takeEvents()) {
+            match e {
+                LinkEvent.Met(id, role) => { self._meet(c, id); }
+                LinkEvent.Up(id, role) => { self._enter(c, id, role); }
+                LinkEvent.Message(m) => {
+                    if (c.face > 0) {
+                        try {
+                            t.messageIn(c.face, m);
+                        } catch (Exception as x) {
+                            self._log("face " + c.face.to_string() + " does not keep to the protocol: " + x.message);
+                            c.connection.close(CLOSE_INVALID);
+                        }
+                    }
+                }
+                LinkEvent.Down(why) => { self._log("face " + c.face.to_string() + ": " + why); }
+            }
+        }
+        return self._distribute();
+    }
+    # This node made a connection, and knows now to whom.
+    safe modifier func _meet(c: Client, id: ZenohId): void {
+        let client = c;
+        client.met(id.text());
+        if (self._isThere(client.name) or self._stopping) {
+            c.connection.close(CLOSE_MAX_LINKS);
+            # (`_asked` is for the connection that asks)
+            client.met("");
+            return;
+        }
+        self._asking.set(client.name, true);
+        let l = c.connection.link;
+        l.proceed();
+        c.connection.wake();
+    }
+    # The other node has answered, or the connection is gone: who was held can come in, or not.
+    safe modifier func _asked(name: string): void {
+        if (name == "") { return; }
+        let old = self._asking.remove(name);
+        let held = self._held;
+        self._held = [];
+        for (h in held) { if (h.client.name == name) { self._enter(h.client, h.id, h.role); } else { self._held.push(h); } }
+        let crowded = self._distribute();
+    }
+    safe modifier func _enter(c: Client, id: ZenohId, role: int): void {
+        let t = self._tables;
+        let client = c;
+        client.met(id.text());
+        if (self._stopping) {
+            c.connection.close(CLOSE_GENERIC);
+            return;
+        }
+        if (not c.opened and self._asking.contains(client.name) and not c.connection.link.isDown()) {
+            # Both nodes have connected to each other at the same time. One connection is to stay: the one that the node with
+            # the lower id made.
+            if (idIsBefore(self.config.id, id)) { c.connection.close(CLOSE_MAX_LINKS); } else { self._held.push(Held(client, id, role)); }
+            return;
+        }
+        if (t.hasName(client.name)) {
+            self._log("refused " + id.text() + ": it is connected already");
+            c.connection.close(CLOSE_MAX_LINKS);
+            return;
+        }
+        if (t.faceCount() >= self.config.maxSessions) {
+            self._log("refused " + id.text() + ": too many sessions");
+            c.connection.close(CLOSE_MAX_SESSIONS);
+            return;
+        }
+        let l = c.connection.link;
+        l.accept();
+        if (not l.isUp()) { return; }
+        let face = t.addFace(id, role);
+        client.become(face);
+        self._clients.set(face, client);
+        self._log("face " + face.to_string() + ": " + roleName(role) + " " + id.text());
+        c.connection.wake();
+        if (c.opened) {
+            self._wasTried(c.locator);
+            self._asked(client.name);
+        }
+    }
+
+    # Give the faces what is for them. Those that have too much waiting, for a message that must not be dropped, are returned.
+    safe modifier func _distribute(): list[Crowd] {
+        let crowded = self.settle();
+        if (self._localFace > 0) { self._onLocal(); }
+        return crowded;
+    }
+    ## Carry what the program's session has to say to the others, and what they have for it to its core.
+    pub safe modifier func settle(): list[Crowd] {
+        let t = self._tables;
+        var crowded: list[Crowd] = [];
+        var more = true;
+        while (more) {
+            self._giveOut(edits: crowded);
+            more = false;
+            match self._core {
+                Some(core) => {
+                    for (m in core.takeMessages()) {
+                        t.messageIn(self._localFace, m);
+                        more = true;
+                    }
+                }
+                None => {}
+            }
+        }
+        return crowded;
+    }
+    safe modifier func _giveOut(edits crowded: list[Crowd]): void {
+        let t = self._tables;
+        for (o in t.takeOutput()) {
+            if (o.face == self._localFace) {
+                let core: SessionCore = self._core!;
+                core.messageIn(o.message);
+                continue;
+            }
+            match self._clients.get(o.face) {
+                Some(c) => {
+                    c.connection.send(o.message);
+                    let qos = qosOfMessage(o.message);
+                    if ((qos & QOS_BLOCK) != 0 and c.connection.isCrowded(qos)) {
+                        var known = false;
+                        for (x in crowded) { if (x.client.face == c.face and x.qos == qos) { known = true; } }
+                        if (not known) { crowded.push(Crowd(c, qos)); }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    ## Wait until the face has taken some of what waits for it, or is given up.
+    pub async func _waitFor(x: Crowd): Task[void] {
+        let to = x.client.connection;
+        let until = nowMs() + self.config.blockTimeout;
+        while (to.isCrowded(x.qos) and not to.link.isDown()) {
+            if (nowMs() > until) {
+                self._log("face " + x.client.face.to_string() + " takes nothing: given up");
+                safe { to.abandon(CLOSE_UNRESPONSIVE); }
+                return;
+            }
+            await sleep(Duration.milliseconds(5));
+        }
+    }
+}
+
+# (where there is no IPv6, all addresses of IPv4 have to do)
+func listenOn(locator: string): Listener {
+    let a = addressOf(locator);
+    try {
+        return listenAt(Endpoint.Tcp(a), ListenOptions());
+    } catch (IoError as e) {
+        if (not (a.ip.isV6() and a.ip.isUnspecified())) { throw e; }
+        return listenAt(Endpoint.Tcp(addressOf("tcp/0.0.0.0:" + a.port.to_string())), ListenOptions());
+    }
+}
+# Where others can reach a listener.
+func locatorsOf(l: Listener): list[string] {
+    match l.localEndpoint() {
+        Endpoint.Tcp(a) => {
+            if (not a.ip.isUnspecified()) { return ["tcp/" + a.toString()]; }
+            var out: list[string] = [];
+            for (x in ownAddresses(l.osHandle())) { out.push("tcp/" + x + ":" + a.port.to_string()); }
+            return out;
+        }
+        _ => { return []; }
+    }
+}
+
+pub class Crowd {
+    pub let client: Client;
+    pub let qos: int;
+    pub func constructor(client: Client, qos: int) {
+        self.client = client;
+        self.qos = qos;
+    }
+}

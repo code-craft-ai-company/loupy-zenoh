@@ -1,9 +1,11 @@
 # Makes tests/vectors/upstream.txt with upstream's own codec. Clone eclipse-zenoh/zenoh at 1.10.2 to tools/vectors/zenoh
 # (or point the paths at a clone), then: cargo run -- 400 > ../../tests/vectors/upstream.txt
+#   cargo run --bin graph > ../../tests/vectors/graph.txt
 [package]
 name = "vectors"
 version = "0.0.0"
 edition = "2021"
+default-run = "vectors"
 
 [workspace]
 
@@ -12,3 +14,4 @@ zenoh-codec = { path = "zenoh/commons/zenoh-codec" }
 zenoh-protocol = { path = "zenoh/commons/zenoh-protocol", features = ["test", "std"] }
 zenoh-buffers = { path = "zenoh/commons/zenoh-buffers", features = ["std"] }
 rand = "0.8"
+petgraph = "0.8.3"

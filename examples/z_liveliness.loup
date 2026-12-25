@@ -4,9 +4,10 @@
 # Ports: examples/examples/z_sub_liveliness.rs
 # Ports: examples/examples/z_get_liveliness.rs
 
-# Liveliness tokens: `z_liveliness token|sub|get [key expression] [router's locator]`
+# Liveliness tokens: `z_liveliness token|sub|get [key expression] [where]`
 
-from zenoh.session.api import (Session, SessionConfig, openSession);
+from zenoh.session.api import (Session, openSession);
+from zenoh.session.arguments import (sessionConfigOf);
 
 async func work(session: Session, what: string, key: string): Task[void] {
     if (what == "token") {
@@ -16,6 +17,7 @@ async func work(session: Session, what: string, key: string): Task[void] {
         return;
     }
     if (what == "get") {
+        await session.ready();
         let replies = session.livelinessGet(key);
         var more = true;
         while (more) {
@@ -43,7 +45,7 @@ async func main(): Task[void] {
     let what = if (a.length() > 0) { a[0] } else { "token" };
     let key = if (a.length() > 1) { a[1] } else { "group1/loup" };
     let router = if (a.length() > 2) { a[2] } else { "tcp/127.0.0.1:7447" };
-    let session = await openSession(SessionConfig(connect=[router]));
+    let session = await openSession(sessionConfigOf(router));
     await group {
         spawn session.run();
         spawn work(session, what, key);

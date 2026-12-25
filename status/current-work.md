@@ -4,13 +4,21 @@
 
 - **Codec**: 550 messages that upstream's codec wrote are read, and written again byte for byte.
 - **Key expressions**: upstream's own cases.
-- **Links, session rules, router tables**: unit tests without I/O.
+- **Links, session rules, router tables**: unit tests without I/O, with whole networks of routers, peers and clients.
+- **Ways between routers**: the same trees as upstream's (petgraph's Bellman-Ford) for the graphs in `tests/vectors/graph.txt`.
 - **Against Eclipse Zenoh 1.10.2** (`tests/interop`): the Loup programs with Zenoh's router, and with Loup's; Python clients
   through Loup's router; garbage, stalled clients, a router that goes away and comes back.
+  Chains and rings of routers, all Loup's or mixed with Zenoh's in both orders, with a router that fails; peers at routers and at
+  two routers; Loup's peers with Zenoh's in both directions, both at once, by gossip and by multicast.
 
 ## Known gaps in what is there
 
-- `zenohd` lets in clients only. Other routers and peers are refused with a message in its log.
+- A client does not look for its router by multicast.
+- Scouting and gossip tell IPv4 addresses only.
+- A peer that is connected to several routers can have its samples delivered twice to clients of some of them. Upstream does the
+  same; the unit test `routing_test` pins it.
+- A peer waits up to half a second with its first message, until it knows the others. What is put while no other is known is lost,
+  as with upstream.
 - It runs on one processor. A client that stops reading holds up who publishes to it with `block`, for up to 4 seconds; then it
   is closed.
 - Session: no `undeclareKeyexpr`, no matching status for Loup publishers, no `Querier`, no advanced publishers and subscribers.
@@ -22,5 +30,5 @@
 
 ## Not started
 
-Routers among routers, peers, scouting by multicast, other links than TCP, shared memory, authentication, access control,
+Regions and gateways as configuration, other links than TCP, shared memory, authentication, access control,
 compression, storages, plugins, configuration files.

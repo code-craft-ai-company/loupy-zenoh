@@ -1,0 +1,181 @@
+@mode(host.dual)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+# Ports: zenoh/src/net/protocol/gossip.rs (partial)
+# Ports: zenoh/src/net/protocol/network.rs (partial)
+
+# How peers find each other: who is connected to a node hears from it where its other neighbours can be reached. A router does
+# this for its peers, and learns from them which other routers they are connected to.
+
+from zenoh.protocol.core import (PEER, ROUTER, ZenohId);
+from zenoh.protocol.linkstate import (LinkState);
+from zenoh.router.graph import (idIsBefore);
+from zenoh.router.nodes import (Heard, Node, NodeLink, Nodes, StatesOut);
+
+## A node that was heard of, and where it can be reached.
+pub class Found {
+    pub let id: ZenohId;
+    pub let role: int;
+    pub let locators: list[string];
+    pub func constructor(id: ZenohId, role: int, locators: list[string]) {
+        self.id = id;
+        self.role = role;
+        self.locators = locators;
+    }
+}
+
+func same(a: list[string]?, b: list[string]?): bool {
+    match a {
+        Some(x) => { match b { Some(y) => { return x == y; }, None => { return false; } } }
+        None => { return b == None; }
+    }
+}
+
+pub class Gossip {
+    let _role: int;
+    let _nodes: Nodes;
+    var _found: list[Found];
+
+    ## For a router, or for a peer.
+    pub func constructor(id: ZenohId, role: int) {
+        self._role = role;
+        self._nodes = Nodes(id, role, role == ROUTER);
+        self._found = [];
+    }
+    pub safe func setLocators(locators: list[string]): void { self._nodes.own.setLocators(Some(locators)); }
+    pub safe modifier func takeOutput(): list[StatesOut] { return self._nodes.takeOutput(); }
+    pub func hasFound(): bool { return self._found.length() > 0; }
+    ## Nodes that this one could connect to.
+    pub safe modifier func takeFound(): list[Found] {
+        let out = self._found;
+        self._found = [];
+        return out;
+    }
+
+    pub safe modifier func addLink(face: int, id: ZenohId, role: int): void {
+        let name = id.text();
+        self._nodes.links.set(face, NodeLink(face, name, role));
+        var all: list[LinkState] = [];
+        if (self._role == ROUTER) {
+            for (n in self._nodes.all()) {
+                if (n.number == 0 or self._nodes.isLinked(n.name)) { all.push(self._nodes.state(n, true, false, true)); }
+            }
+            self._nodes.send(face, all);
+            return;
+        }
+        let known = self._nodes.find(name);
+        let node: Node = match known { Some(n) => n, None => self._nodes.add(id, role, 0) };
+        if (known == None) { node.setKind(role, role == ROUTER); }
+        let own = self._nodes.own;
+        own.linkTo(name);
+        own.changed();
+        self._tellRouters(face, if (known == None) { Some(node) } else { None });
+        for (n in self._nodes.all()) { all.push(self._nodes.state(n, true, role == ROUTER and n.number == 0, true)); }
+        self._nodes.send(face, all);
+    }
+    # A router has to know which others its peer is connected to: only one of them passes on what comes from afar.
+    safe modifier func _tellRouters(except_: int, more: Node?): void {
+        let own = self._nodes.own;
+        for (l in self._nodes.links.values()) {
+            if (l.face != except_ and l.role == ROUTER) {
+                var states: list[LinkState] = [];
+                match more { Some(n) => { states.push(self._nodes.state(n, true, false, false)); }, None => {} }
+                states.push(self._nodes.state(own, false, true, true));
+                self._nodes.send(l.face, states);
+            }
+        }
+    }
+    pub safe modifier func removeLink(face: int): void {
+        match self._nodes.links.remove(face) {
+            Some(l) => {
+                self._nodes.remove(l.name);
+                if (self._role == PEER) {
+                    # (upstream does not say this: its routers go on believing in the connection)
+                    let own = self._nodes.own;
+                    own.unlink(l.name);
+                    own.changed();
+                    self._tellRouters(face, None);
+                }
+            }
+            None => {}
+        }
+    }
+
+    pub safe modifier func statesIn(face: int, states: list[LinkState]): void {
+        for (h in self._nodes.heard(face, states)) {
+            if (h.name != self._nodes.own.name) { if (self._role == ROUTER) { self._heardAsRouter(h); } else { self._heardAsPeer(face, h); } }
+        }
+    }
+    safe modifier func _heardAsRouter(h: Heard): void {
+        match self._nodes.find(h.name) {
+            Some(n) => {
+                if (n.version >= h.version) { return; }
+                n.setVersion(h.version);
+                if (h.links.length() > 0) { n.setLinks(h.links); }
+                n.setKind(h.role, h.isGateway);
+                if (h.locators == None or same(n.locators, h.locators)) { return; }
+                n.setLocators(h.locators);
+                self._passOn(n);
+            }
+            None => {
+                let n = self._nodes.add(h.id, h.role, h.version);
+                n.setKind(h.role, h.isGateway);
+                n.setLocators(h.locators);
+                n.setLinks(h.links);
+                if (h.locators != None) { self._passOn(n); }
+            }
+        }
+    }
+    safe modifier func _heardAsPeer(face: int, h: Heard): void {
+        if (self._nodes.faceOf(h.name) == face) {
+            var isNews = false;
+            match self._nodes.find(h.name) {
+                Some(n) => {
+                    if (n.version < h.version) {
+                        n.setVersion(h.version);
+                        if (h.locators != None and not same(n.locators, h.locators)) {
+                            n.setLocators(h.locators);
+                            isNews = true;
+                        }
+                    }
+                    if (isNews) { self._passOn(n); }
+                }
+                None => {}
+            }
+        }
+        match h.locators {
+            Some(l) => { if (l.length() > 0) { self._found.push(Found(h.id, h.role, l)); } }
+            None => {}
+        }
+    }
+    # Where a neighbour is reached is for the other neighbours to know.
+    safe modifier func _passOn(n: Node): void {
+        if (not self._nodes.isLinked(n.name)) { return; }
+        for (l in self._nodes.links.values()) {
+            if (l.name != n.name) { self._nodes.send(l.face, [self._nodes.state(n, true, false, true)]); }
+        }
+    }
+
+    ## Of the routers that the peer is connected to, whether this one (`own`) is to pass on what comes for it, or from it, across
+    ## the border between peers and routers. `source` is where it comes from.
+    pub func isGatewayFor(peer: string, source: string): bool {
+        var first: Node? = None;
+        match self._nodes.find(peer) {
+            Some(p) => {
+                for (name in p.links.keys()) {
+                    match self._nodes.find(name) {
+                        Some(n) => {
+                            if (n.isGateway) {
+                                if (n.name == source) { return false; }
+                                first = match first { Some(f) => if (idIsBefore(f.id, n.id)) { Some(n) } else { Some(f) }, None => Some(n) };
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
+        match first { Some(f) => { return f.number == 0; }, None => { return true; } }
+    }
+}

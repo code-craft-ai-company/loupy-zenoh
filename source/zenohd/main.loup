@@ -3,26 +3,41 @@
 # Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
 # Ports: zenohd/src/main.rs (partial)
 
-# A Zenoh router: `zenohd [-l <locator>]... [-i <id>]`
+# A Zenoh router: `zenohd [-l <locator>]... [-e <locator>]... [-i <id>]`
 
 from zenoh.error import (ZenohError);
 from zenoh.net.node_id import (randomId);
 from zenoh.protocol.core import (ZenohId);
-from zenoh.router.server import (Router, RouterConfig);
+from zenoh.net.connection import (Connection);
+from zenoh.router.node import (Node, NodeConfig, SCOUTING_ADDRESS);
 
-const USAGE: string = "usage: zenohd [-l|--listen <locator>]... [-i|--id <hexadecimal id>]\n"
+const USAGE: string = "usage: zenohd [-l|--listen <locator>]... [-e|--connect <locator>]... [-i|--id <hexadecimal id>]\n"
     + "  -l  where to listen, tcp/[::]:7447 if not said; it can be said several times\n"
+    + "  -e  another router to connect to, and again when the connection is lost; it can be said several times\n"
+    + "  --no-multicast-scouting  do not answer peers and clients that look for routers on the local network\n"
+    + "  --scouting <address>     where they look, 224.0.0.224:7446 if not said\n"
     + "  -i  the router's id, a new one if not said";
+
+async func noRoom(c: Connection): Task[void] {}
 
 async func main(): Task[void] {
     let given = args();
     var listen: list[string] = [];
+    var connect: list[string] = [];
+    var scouting = SCOUTING_ADDRESS;
     var id = "";
     var i = 0;
     while (i < given.length()) {
         let a = given[i];
         if ((a == "-l" or a == "--listen") and i + 1 < given.length()) {
             listen.push(given[i + 1]);
+        } else if ((a == "-e" or a == "--connect") and i + 1 < given.length()) {
+            connect.push(given[i + 1]);
+        } else if (a == "--scouting" and i + 1 < given.length()) {
+            scouting = given[i + 1];
+        } else if (a == "--no-multicast-scouting") {
+            scouting = "";
+            i = i - 1;
         } else if ((a == "-i" or a == "--id") and i + 1 < given.length()) {
             id = given[i + 1];
         } else {
@@ -35,7 +50,9 @@ async func main(): Task[void] {
     try {
         let own = if (id == "") { randomId() } else { ZenohId.parse(id) };
         println("zenohd " + own.text());
-        let router = Router(RouterConfig(id=own, listen=listen), func(line: string): void { println(line); });
+        let router = Node(NodeConfig(id=own, listen=listen, connect=connect, scouting=scouting), func(line: string): void { println(line); }, None,
+            func(): void {}, noRoom);
+        safe { router.listen(); }
         await router.run();
     } catch (Exception as e) {
         println("zenohd: " + e.message);

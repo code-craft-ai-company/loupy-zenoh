@@ -37,6 +37,7 @@ func described(events: list[LinkEvent]): string {
     var out: list[string] = [];
     for (e in events) {
         match e {
+            LinkEvent.Met(id, role) => { out.push("met " + id.text() + " " + role.to_string()); }
             LinkEvent.Up(id, role) => { out.push("up " + id.text() + " " + role.to_string()); }
             LinkEvent.Message(m) => {
                 match m {
@@ -160,6 +161,20 @@ safe func test_close_and_nonsense() {
     l.room().append(BufferView.of(b"\x05\x00GET / HTTP/1.1\r\n\r\n"));
     l.received(0);
     expect(l.isDown(), "refused");
+}
+
+safe func test_the_side_that_opens_can_think_about_it() {
+    let a = Link(LinkConfig(ZenohId.parse("a1"), CLIENT, asks=true), true, 0);
+    let b = Link(LinkConfig(ZenohId.parse("b2"), ROUTER), false, 0);
+    let x1 = carry(edits: a, edits: b, 0) + carry(edits: b, edits: a, 0);
+    expectEq(described(a.takeEvents()), "met b2 0", "a knows who it is");
+    expectEq(described(b.takeEvents()), "", "b waits");
+    a.proceed();
+    let x2 = carry(edits: a, edits: b, 0) + carry(edits: b, edits: a, 0);
+    expectEq(described(b.takeEvents()), "up a1 2", "b was asked");
+    b.accept();
+    let x3 = carry(edits: a, edits: b, 0) + carry(edits: b, edits: a, 0);
+    expectEq(described(a.takeEvents()), "up b2 0", "a is in");
 }
 
 func test_sequence_numbers() {

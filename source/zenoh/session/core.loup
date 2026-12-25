@@ -501,7 +501,7 @@ pub class SessionCore {
             NetworkMessage.AnswersEnd(e) => { self._endFrom(e.request, false); }
             NetworkMessage.Declaration(d) => { self._declarationIn(d); }
             NetworkMessage.Wish(i) => {}
-            NetworkMessage.Admin => {}
+            NetworkMessage.Administration(a) => {}
         }
     }
     safe modifier func _declarationIn(d: Declare): void {

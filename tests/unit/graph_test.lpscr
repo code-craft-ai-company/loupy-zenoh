@@ -1,0 +1,177 @@
+@mode(host.scripted)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+
+# The graph of routers, against vectors made with upstream's libraries (tools/vectors), and several of them that talk.
+
+from debug.assert import (expect, expectEq);
+from io.fs import (readText);
+from system.text import (parseInt);
+from zenoh.protocol.core import (PEER, ROUTER, ZenohId);
+from zenoh.protocol.linkstate import (LinkState, linkStatesToView, readLinkStates);
+from zenoh.router.gossip import (Gossip);
+from zenoh.router.graph import (Edge, RouterGraph, Ways, edgeCost, pairHash);
+
+func test_hashes() {
+    var n = 0;
+    for (line in readText("tests/vectors/graph.txt").split("\n")) {
+        if (line.startsWith("H ")) {
+            let p = line.split(" ");
+            let a = ZenohId.parse(p[1]);
+            let b = ZenohId.parse(p[2]);
+            expectEq(pairHash(a, b).to_string(), p[3], line);
+            expectEq(pairHash(b, a).to_string(), p[3], line);
+            n = n + 1;
+        }
+    }
+    expect(n >= 50, "there are some");
+}
+func test_trees() {
+    var n = 0;
+    for (line in readText("tests/vectors/graph.txt").split("\n")) {
+        if (line.startsWith("T ")) {
+            let p = line.split(" ");
+            let count = parseInt(p[1]).unwrap();
+            var edges: list[Edge] = [];
+            for (e in p[2].split(",")) {
+                let x = e.split("-");
+                edges.push(Edge(parseInt(x[0]).unwrap(), parseInt(x[1]).unwrap(), edgeCost(100, parseInt(x[2]).unwrap())));
+            }
+            var got: list[string] = [];
+            for (root in 0..count) {
+                var one: list[string] = [];
+                for (b in Ways(root, count, edges).before) { one.push(if (b < 0) { "-" } else { b.to_string() }); }
+                got.push(one.join("."));
+            }
+            expectEq(got.join(","), p[3], line);
+            n = n + 1;
+        }
+    }
+    expect(n >= 30, "there are some");
+}
+func test_states_there_and_back() {
+    let a = LinkState(3, 7, Some(ZenohId.parse("a1")), PEER, Some(["tcp/1.2.3.4:5", "tcp/[::1]:6"]), [0, 300], [0, 5], true);
+    let b = LinkState(0, 1, None, -1, None, [], [], false);
+    let r = readLinkStates(linkStatesToView([a, b]));
+    expectEq(r.length(), 2, "both");
+    expectEq(r[0].id!.text() + " " + r[0].locators!.join(",") + " " + r[0].role.to_string(), "a1 tcp/1.2.3.4:5,tcp/[::1]:6 1", "a");
+    expect(r[0].links == [0, 300] and r[0].weights == [0, 5] and r[0].isGateway and r[0].number == 3 and r[0].version == 7, "a, too");
+    expect(r[1].id == None and r[1].role == -1 and r[1].locators == None and not r[1].isGateway, "b");
+}
+
+# Routers named 1, 2, ..; the face of router b at router a is b.
+class World {
+    pub let graphs: list[RouterGraph];
+    pub let lost: list[string];
+    func constructor(n: int) {
+        self.graphs = [];
+        self.lost = [];
+        for (i in 0..n) { self.graphs.push(RouterGraph(ZenohId.parse((i + 1).to_string()))); }
+    }
+    safe modifier func settle(): void {
+        var more = true;
+        while (more) {
+            more = false;
+            for (i in 0..self.graphs.length()) {
+                for (o in self.graphs[i].takeOutput()) {
+                    more = true;
+                    let states = readLinkStates(linkStatesToView(o.states));
+                    for (x in self.graphs[o.face - 1].statesIn(i + 1, states)) { self.lost.push(o.face.to_string() + ":" + x); }
+                }
+            }
+        }
+        for (g in self.graphs) { let grown = g.grow(); }
+    }
+    safe modifier func join(a: int, b: int): void {
+        self.graphs[a - 1].addLink(b, ZenohId.parse(b.to_string()));
+        self.graphs[b - 1].addLink(a, ZenohId.parse(a.to_string()));
+        self.settle();
+    }
+    safe modifier func part(a: int, b: int): void {
+        for (x in self.graphs[a - 1].removeLink(b)) { self.lost.push(a.to_string() + ":" + x); }
+        for (x in self.graphs[b - 1].removeLink(a)) { self.lost.push(b.to_string() + ":" + x); }
+        self.settle();
+    }
+    # Who is reached by what router `root` says to all, and how often.
+    func reached(root: int): string {
+        var got: list[string] = [];
+        var left: list[list[int]] = [[root, 0]];
+        var steps = 0;
+        while (left.length() > 0 and steps < 100) {
+            steps = steps + 1;
+            let at = left.pop();
+            got.push(at[0].to_string());
+            let g = self.graphs[at[0] - 1];
+            for (f in g.childrenOf(g.numberOf(root.to_string()))) { left.push([f, at[0]]); }
+        }
+        got.sort(func(a: string, b: string): int { return if (a < b) { -1 } else if (a == b) { 0 } else { 1 }; });
+        return got.join(" ");
+    }
+}
+
+safe func test_routers_in_a_ring_are_reached_once() {
+    let w = World(5);
+    w.join(1, 2);
+    w.join(3, 4);
+    w.join(2, 3);
+    for (i in 1..5) { expectEq(w.reached(i), "1 2 3 4", "a chain, from " + i.to_string()); }
+    w.join(4, 1);
+    w.join(2, 5);
+    w.join(1, 3);
+    for (i in 1..6) { expectEq(w.reached(i), "1 2 3 4 5", "with rings, from " + i.to_string()); }
+    let g = w.graphs[3];
+    expectEq(g.towards(0, "5") == 3 or g.towards(0, "5") == 1, true, "the way to 5");
+    expectEq(g.towards(0, "9"), -1, "an unknown one");
+    w.part(1, 3);
+    w.part(2, 3);
+    for (i in 1..6) { expectEq(w.reached(i), "1 2 3 4 5", "a chain again, from " + i.to_string()); }
+    expectEq(w.lost.join(","), "", "none is lost");
+    w.part(4, 1);
+    expectEq(w.reached(1), "1 2 5", "one part");
+    expectEq(w.reached(4), "3 4", "the other");
+    expectEq(w.graphs[0].routers().length(), 3, "1 knows 1, 2, 5");
+    w.join(3, 5);
+    for (i in 1..6) { expectEq(w.reached(i), "1 2 3 4 5", "together again, from " + i.to_string()); }
+}
+
+safe func test_grown_trees() {
+    let w = World(3);
+    w.join(1, 2);
+    w.graphs[1].addLink(3, ZenohId.parse("3"));
+    w.graphs[2].addLink(2, ZenohId.parse("2"));
+    for (o in w.graphs[1].takeOutput()) { if (o.face == 3) { let n = w.graphs[2].statesIn(2, o.states); } }
+    for (o in w.graphs[2].takeOutput()) { let n = w.graphs[1].statesIn(3, o.states); }
+    var got: list[string] = [];
+    for (g in w.graphs[1].grow()) { for (f in g.faces) { got.push(g.root + ">" + f.to_string()); } }
+    expectEq(got.join(" "), "2>3 1>3 3>1", "what 1 and 2 have is to be told to 3, what 3 has to 1");
+}
+
+safe func test_peers_hear_of_each_other() {
+    let r = Gossip(ZenohId.parse("f"), ROUTER);
+    let a = Gossip(ZenohId.parse("a"), PEER);
+    let b = Gossip(ZenohId.parse("b"), PEER);
+    a.setLocators(["tcp/a"]);
+    b.setLocators(["tcp/b"]);
+    r.setLocators([]);
+    r.addLink(1, ZenohId.parse("a"), PEER);
+    a.addLink(1, ZenohId.parse("f"), ROUTER);
+    r.addLink(2, ZenohId.parse("b"), PEER);
+    b.addLink(1, ZenohId.parse("f"), ROUTER);
+    for (i in 0..3) {
+        for (o in a.takeOutput()) { r.statesIn(1, o.states); }
+        for (o in b.takeOutput()) { r.statesIn(2, o.states); }
+        for (o in r.takeOutput()) { if (o.face == 1) { a.statesIn(1, o.states); } else { b.statesIn(1, o.states); } }
+    }
+    let atA = a.takeFound();
+    expectEq(atA.length(), 1, "a hears of one");
+    expectEq(atA[0].id.text() + " " + atA[0].locators.join(","), "b tcp/b", "which is b");
+    expect(r.isGatewayFor("a", "7"), "the only router");
+    expect(not r.isGatewayFor("a", "f"), "itself");
+    # another router, with a higher id, comes to a
+    a.addLink(2, ZenohId.parse("ff"), ROUTER);
+    for (o in a.takeOutput()) { if (o.face == 1) { r.statesIn(1, o.states); } }
+    expect(not r.isGatewayFor("a", "7"), "that one passes on for a");
+    expect(r.isGatewayFor("b", "7"), "not for b");
+    a.removeLink(2);
+    for (o in a.takeOutput()) { if (o.face == 1) { r.statesIn(1, o.states); } }
+    expect(r.isGatewayFor("a", "7"), "it is gone");
+}

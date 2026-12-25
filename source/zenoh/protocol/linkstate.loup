@@ -1,0 +1,112 @@
+@mode(host.dual)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+# Ports: zenoh/src/net/protocol/linkstate.rs (partial)
+# Ports: zenoh/src/net/codec/linkstate.rs
+
+# What nodes tell each other about the nodes that they know, and who is connected to whom.
+
+from io.buffer import (BufferView);
+from zenoh.error import (ZenohError, E_ZENOH_PROTOCOL);
+from zenoh.protocol.core import (CLIENT, ZenohId);
+from zenoh.protocol.wire import (WireReader, WireWriter);
+
+const HAS_ID: int = 1;
+const HAS_ROLE: int = 2;
+const HAS_LOCATORS: int = 4;
+const HAS_WEIGHTS: int = 8;
+const IS_GATEWAY: int = 16;
+
+pub class LinkState {
+    ## The sender's number for the node. What it stands for is told once, by a state with an id.
+    pub let number: int;
+    ## Grows with each change: an older state than the one that is known means nothing.
+    pub let version: int;
+    pub let id: ZenohId?;
+    ## ROUTER, PEER or CLIENT; -1 if not said.
+    pub let role: int;
+    pub let locators: list[string]?;
+    ## The numbers of the nodes that it is connected to, and what each connection costs (0: not said), if any says so.
+    pub let links: list[int];
+    pub let weights: list[int];
+    ## Whether the node leads from here to other regions.
+    pub let isGateway: bool;
+    pub func constructor(number: int, version: int, id: ZenohId?, role: int, locators: list[string]?, links: list[int],
+            weights: list[int], isGateway: bool) {
+        self.number = number;
+        self.version = version;
+        self.id = id;
+        self.role = role;
+        self.locators = locators;
+        self.links = links;
+        self.weights = weights;
+        self.isGateway = isGateway;
+    }
+}
+
+safe func writeState(edits w: WireWriter, s: LinkState): void {
+    var options = 0;
+    match s.id { Some(id) => { options = options | HAS_ID; }, None => {} }
+    if (s.role >= 0) { options = options | HAS_ROLE; }
+    match s.locators { Some(l) => { options = options | HAS_LOCATORS; }, None => {} }
+    if (s.weights.length() > 0) { options = options | HAS_WEIGHTS; }
+    if (s.isGateway) { options = options | IS_GATEWAY; }
+    w.zint(options);
+    w.zint(s.number);
+    w.zint(s.version);
+    match s.id { Some(id) => { w.sized(id.data); }, None => {} }
+    if (s.role >= 0) { w.u8(1 << s.role); }
+    match s.locators {
+        Some(l) => {
+            w.zint(l.length());
+            for (x in l) { w.text(x); }
+        }
+        None => {}
+    }
+    w.zint(s.links.length());
+    for (n in s.links) { w.zint(n); }
+    for (n in s.weights) { w.zint(n); }
+}
+# A count of things that take at least a byte each.
+safe func countIn(edits r: WireReader): int { return r.bounded(r.remaining()); }
+
+safe func readState(edits r: WireReader): LinkState {
+    let options = r.zint();
+    let number = r.bounded(0xFFFFFFFF);
+    let version = r.zint();
+    var id: ZenohId? = None;
+    if ((options & HAS_ID) != 0) { id = Some(ZenohId(r.sized())); }
+    var role = 0 - 1;
+    if ((options & HAS_ROLE) != 0) {
+        let bit = r.u8();
+        role = if (bit == 1) { 0 } else if (bit == 2) { 1 } else if (bit == 4) { CLIENT } else { 0 - 1 };
+        if (role < 0) { throw ZenohError(E_ZENOH_PROTOCOL, "a link state has no known role"); }
+    }
+    var locators: list[string]? = None;
+    if ((options & HAS_LOCATORS) != 0) {
+        var all: list[string] = [];
+        let n = countIn(edits: r);
+        for (i in 0..n) { all.push(r.text()); }
+        locators = Some(all);
+    }
+    var links: list[int] = [];
+    let n = countIn(edits: r);
+    for (i in 0..n) { links.push(r.zint()); }
+    var weights: list[int] = [];
+    if ((options & HAS_WEIGHTS) != 0) { for (i in 0..n) { weights.push(r.bounded(0xFFFF)); } }
+    return LinkState(number, version, id, role, locators, links, weights, (options & IS_GATEWAY) != 0);
+}
+
+pub safe func linkStatesToView(all: list[LinkState]): BufferView {
+    var w = WireWriter(256);
+    w.zint(all.length());
+    for (s in all) { writeState(edits: w, s); }
+    return w.view();
+}
+pub safe func readLinkStates(data: BufferView): list[LinkState] {
+    var r = WireReader(data);
+    var out: list[LinkState] = [];
+    let n = countIn(edits: r);
+    for (i in 0..n) { out.push(readState(edits: r)); }
+    return out;
+}

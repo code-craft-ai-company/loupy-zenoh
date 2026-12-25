@@ -8,9 +8,10 @@
 
 from core.time import (Duration, sleep);
 from io.buffer import (Buffer);
+from net.addressing import (SocketAddr);
 from net.tcp import (Endpoint, Stream, connectTo);
 from system.time import (monotonicNs);
-from zenoh.error import (ZenohError, E_ZENOH_CLOSED);
+from zenoh.error import (ZenohError, E_ZENOH_CONNECT);
 from zenoh.net.locator import (addressOf);
 from zenoh.net.signal import (Signal);
 from zenoh.net.socket_options import (sendAtOnce);
@@ -161,10 +162,50 @@ pub class Connection {
     pub func release(): void { try { self._stream.close(); } catch (Exception as e) {} }
 }
 
-## Connect to a locator. An exception if that cannot be.
-pub async func dial(locator: string, config: LinkConfig): Task[Connection] {
+# Ends a group of tasks, of which one has done what the group was for.
+class Settled : Exception {
+    pub func constructor() { self.message = "settled"; }
+}
+class Attempt {
+    pub var stream: Stream?;
+    pub var why: string;
+    pub func constructor() {
+        self.stream = None;
+        self.why = "no answer in time";
+    }
+    pub safe modifier func worked(s: Stream): void { self.stream = Some(s); }
+    pub safe modifier func failed(why: string): void { self.why = why; }
+}
+async func connectInto(a: Attempt, address: SocketAddr): Task[void] {
+    let into = a;
+    try {
+        let s = await connectTo(Endpoint.Tcp(address));
+        safe { into.worked(s); }
+    } catch (IoError as e) {
+        safe { into.failed(e.message); }
+    }
+    throw Settled();
+}
+async func tooLong(ms: int): Task[void] {
+    await sleep(Duration.milliseconds(ms));
+    throw Settled();
+}
+
+## Connect to a locator, in at most so many milliseconds. An exception if that cannot be.
+pub async func dial(locator: string, config: LinkConfig, timeout: int): Task[Connection] {
     let address = addressOf(locator);
-    let s = await connectTo(Endpoint.Tcp(address));
-    sendAtOnce(s);
-    return Connection(s, config, true);
+    let a = Attempt();
+    try {
+        await group {
+            spawn connectInto(a, address);
+            spawn tooLong(timeout);
+        }
+    } catch (Settled as e) {}
+    match a.stream {
+        Some(s) => {
+            sendAtOnce(s);
+            return Connection(s, config, true);
+        }
+        None => { throw ZenohError(E_ZENOH_CONNECT, a.why); }
+    }
 }

@@ -9,24 +9,54 @@
 # Ports: zenoh/src/net/routing/hat/broker/pubsub.rs (partial)
 # Ports: zenoh/src/net/routing/hat/broker/queries.rs (partial)
 # Ports: zenoh/src/net/routing/hat/broker/token.rs (partial)
+# Ports: zenoh/src/net/routing/hat/peer/mod.rs (partial)
+# Ports: zenoh/src/net/routing/hat/peer/interests.rs (partial)
+# Ports: zenoh/src/net/routing/hat/peer/pubsub.rs (partial)
+# Ports: zenoh/src/net/routing/hat/peer/queries.rs (partial)
+# Ports: zenoh/src/net/routing/hat/peer/token.rs (partial)
+# Ports: zenoh/src/net/routing/hat/router/mod.rs (partial)
+# Ports: zenoh/src/net/routing/hat/router/pubsub.rs (partial)
+# Ports: zenoh/src/net/routing/hat/router/queries.rs (partial)
+# Ports: zenoh/src/net/routing/hat/router/token.rs (partial)
 
-# A router's tables and rules, without the connections: which face has what, and where a message goes that came from one.
-# A face is one node that is connected. Messages for faces are taken with `takeOutput`.
+# The tables and rules of a router or a peer, without the connections: which face has what, and where a message goes that came
+# from one. A face is one node that is connected. Messages for faces are taken with `takeOutput`.
+#
+# The faces are in regions, each with rules of its own:
+#   - Routers, at a router. What a router's own clients and peers have it announces to all routers, along its tree
+#     (graph.loup). Samples and queries go to the routers that have something for them, along the tree of the first router.
+#   - Peers. Each of them is connected to all others that it wants to hear of (gossip.loup): what one of them has, or sends, is
+#     never passed on to another. A router tells its peers what they ask for, as it does with clients. A peer tells the peers
+#     and routers that it is connected to all that its clients have, without being asked.
+#   - Clients, which have only this node. At a peer the program's own session is one of them.
 
 from io.buffer import (BufferView);
 from zenoh.error import (ZenohError, E_ZENOH_PROTOCOL);
 from zenoh.keyexpr import (includes, intersects, isConcrete);
 from zenoh.protocol.body import (DataBody, ReplyBody, Value);
-from zenoh.protocol.core import (Encoding, WireExpr, ZenohId, fullExpr);
-from zenoh.protocol.network import (DECLARE_FINAL, DECLARE_KEYEXPR, DECLARE_QUERYABLE, DECLARE_SUBSCRIBER, DECLARE_TOKEN, Declare,
-    Interest, MODE_CURRENT, MODE_FINAL, MODE_FUTURE, NetworkMessage, Push, Request, Response, ResponseFinal, TARGET_ALL_COMPLETE,
+from zenoh.protocol.core import (CLIENT, Encoding, PEER, ROUTER, WireExpr, ZenohId, fullExpr);
+from zenoh.protocol.linkstate import (linkStatesToView, readLinkStates);
+from zenoh.protocol.network import (ADMIN_LINK_STATE, Admin, DECLARE_FINAL, DECLARE_KEYEXPR, DECLARE_QUERYABLE, DECLARE_SUBSCRIBER, DECLARE_TOKEN, Declare,
+    Interest, MODE_CURRENT, MODE_CURRENT_FUTURE, MODE_FINAL, MODE_FUTURE, NetworkMessage, Push, Request, Response, ResponseFinal, TARGET_ALL_COMPLETE,
     TARGET_BEST_MATCHING, UNDECLARE_KEYEXPR, UNDECLARE_QUERYABLE, UNDECLARE_SUBSCRIBER, UNDECLARE_TOKEN, WANTS_AGGREGATE,
     WANTS_QUERYABLES, WANTS_SUBSCRIBERS, WANTS_TOKENS);
 from zenoh.router.clock import (HybridClock);
+from zenoh.router.gossip import (Found, Gossip);
+from zenoh.router.graph import (RouterGraph);
+from zenoh.router.nodes import (StatesOut);
 from zenoh.session.names import (KeyNames);
 
 ## How long a query is waited for that does not say so itself, in milliseconds.
 pub const DEFAULT_QUERY_TIMEOUT: int = 10000;
+## How long a peer waits for a router to say what there is, in milliseconds.
+const ASK_TIMEOUT: int = 10000;
+## Of messages for administration: before all others, and not to be dropped.
+const ADMIN_QOS: int = 8;
+
+# The regions.
+const ROUTERS: int = 0;
+const PEERS: int = 1;
+const CLIENTS: int = 2;
 
 # The kinds of what faces have. A kind's declarations are DECLARE_SUBSCRIBER + 2 * kind, and + 1 to take them back.
 const SUBSCRIBERS: int = 0;
@@ -38,6 +68,9 @@ func wantOf(kind: int): int {
     if (kind == QUERYABLES) { return WANTS_QUERYABLES; }
     return WANTS_TOKENS;
 }
+const WANTS_ALL: int = WANTS_SUBSCRIBERS | WANTS_QUERYABLES | WANTS_TOKENS;
+# The number of the wish of those that are told all without asking.
+const UNASKED: int = 0 - 1;
 
 # Something that a face declared.
 class Declared {
@@ -63,6 +96,42 @@ class Summary {
         return if (self.complete) { self } else { Summary(true, distance) };
     }
     pub func equals(o: Summary): bool { return self.complete == o.complete and self.distance == o.distance; }
+}
+# One that a client waits for the end of: how many routers have not said yet that they told all.
+class Waiting {
+    pub let face: int;
+    pub let interest: int;
+    pub let deadline: int;
+    pub let left: Remaining;
+    pub func constructor(face: int, interest: int, deadline: int, left: Remaining) {
+        self.face = face;
+        self.interest = interest;
+        self.deadline = deadline;
+        self.left = left;
+    }
+}
+# A client's wish, as a peer passed it on to a router.
+class Asked {
+    pub let face: int;
+    pub let wish: Wish;
+    pub let lasting: bool;
+    pub let waiting: Waiting?;
+    # Whether the router has told all there is.
+    pub var isTold: bool;
+    pub func constructor(face: int, wish: Wish, lasting: bool, waiting: Waiting?) {
+        self.face = face;
+        self.wish = wish;
+        self.lasting = lasting;
+        self.waiting = waiting;
+        self.isTold = false;
+    }
+    pub safe modifier func told(): void { self.isTold = true; }
+}
+func joined(s: Summary?, complete: bool, distance: int): Summary? {
+    match s {
+        Some(x) => { return Some(x.joinedWith(complete, distance)); }
+        None => { return Some(Summary(complete, distance)); }
+    }
 }
 class Told {
     pub let id: int;
@@ -130,21 +199,32 @@ class Face {
     pub let number: int;
     pub let id: ZenohId;
     pub let role: int;
+    pub let region: int;
+    pub let name: string;
     pub let names: KeyNames;
     pub let parts: list[Part];
     pub let wishes: dict[int, Wish];
     pub let pending: dict[int, Pending];
+    # What a peer asked this router, by the interest's number.
+    pub let asked: dict[int, Asked];
+    # False for a peer that has not yet told a peer all that it has: until then it gets everything.
+    pub var isSettled: bool;
     var _next: int;
-    pub func constructor(number: int, id: ZenohId, role: int) {
+    pub func constructor(number: int, id: ZenohId, role: int, region: int, isSettled: bool) {
         self.number = number;
         self.id = id;
         self.role = role;
+        self.region = region;
+        self.name = id.text();
         self.names = KeyNames();
         self.parts = [Part(), Part(), Part()];
         self.wishes = {};
         self.pending = {};
+        self.asked = {};
+        self.isSettled = isSettled;
         self._next = 1;
     }
+    pub safe modifier func settle(): void { self.isSettled = true; }
     pub safe modifier func fresh(): int {
         let n = self._next;
         self._next = (n + 1) & 0x7FFFFFFF;
@@ -157,14 +237,18 @@ class Face {
     }
 }
 
-# All that faces declared of one kind for one key expression: the face, and its declarations' numbers there.
+# Who has something: a face, and its declaration's number there; or, among routers, a router, by its name.
 class Holder {
+    pub let region: int;
     pub let face: int;
     pub let id: int;
+    pub let router: string;
     pub let what: Declared;
-    pub func constructor(face: int, id: int, what: Declared) {
+    pub func constructor(region: int, face: int, id: int, router: string, what: Declared) {
+        self.region = region;
         self.face = face;
         self.id = id;
+        self.router = router;
         self.what = what;
     }
 }
@@ -193,9 +277,9 @@ class Index {
         all.push(h);
         self._set(h.what.key, all);
     }
-    pub safe modifier func remove(key: string, face: int, id: int): void {
+    pub safe modifier func remove(key: string, face: int, id: int, router: string): void {
         var all: list[Holder] = [];
-        for (x in self.at(key)) { if (x.face != face or x.id != id) { all.push(x); } }
+        for (x in self.at(key)) { if (x.face != face or x.id != id or x.router != router) { all.push(x); } }
         self._set(key, all);
     }
     # All whose key expression has keys in common with this one.
@@ -221,6 +305,31 @@ class Index {
     }
 }
 
+# What a router announced: by key expression, for each kind.
+class RouterHas {
+    pub let parts: list[dict[string, Declared]];
+    pub func constructor() { self.parts = [{}, {}, {}]; }
+}
+
+# Where samples for one key go: to faces, and to routers.
+class Route {
+    pub let faces: list[int];
+    pub let routers: list[int];
+    pub func constructor(faces: list[int], routers: list[int]) {
+        self.faces = faces;
+        self.routers = routers;
+    }
+}
+class Routes {
+    let _all: dict[string, Route];
+    pub func constructor() { self._all = {}; }
+    pub func get(key: string): Route? { return self._all.get(key); }
+    pub safe modifier func set(key: string, r: Route): void {
+        if (self._all.length() >= 16384) { self._all.clear(); }
+        self._all.set(key, r);
+    }
+}
+
 ## A message that is to go out, and to which face.
 pub class Output {
     pub let face: int;
@@ -231,21 +340,34 @@ pub class Output {
     }
 }
 
-pub class RouterTables {
+pub class Tables {
     pub let id: ZenohId;
+    ## ROUTER or PEER.
+    pub let role: int;
     let _faces: dict[int, Face];
     let _indexes: list[Index];
     let _clock: HybridClock;
-    # To which faces samples for a key go, for the keys that were seen lately.
-    let _routes: dict[string, list[int]];
+    # The other routers, at a router; and what each of them has, by its name.
+    let _graph: RouterGraph?;
+    let _theirs: dict[string, RouterHas];
+    # What was announced to them.
+    let _announced: RouterHas;
+    let _gossip: Gossip;
+    # Where samples for a key go, for the keys that were seen lately: by where they come from, a region or a router's tree.
+    let _routes: dict[int, Routes];
     var _nextFace: int;
     var _output: list[Output];
     # The time as the caller last told it: milliseconds of a clock that only goes forward, and `ntpTime` of the day's.
     var _now: int;
     var _wall: int;
 
-    pub func constructor(id: ZenohId) {
+    pub func constructor(id: ZenohId, role: int = ROUTER) {
         self.id = id;
+        self.role = role;
+        self._graph = if (role == ROUTER) { Some(RouterGraph(id)) } else { None };
+        self._theirs = {};
+        self._announced = RouterHas();
+        self._gossip = Gossip(id, role);
         self._faces = {};
         self._indexes = [Index(), Index(), Index()];
         self._clock = HybridClock(id);
@@ -266,10 +388,16 @@ pub class RouterTables {
         return out;
     }
     pub func faceCount(): int { return self._faces.length(); }
-    ## Whether a node with this id is connected.
-    pub func hasNode(id: ZenohId): bool {
-        for (f in self._faces.values()) { if (f.id.equals(id)) { return true; } }
+    ## Whether a node with this id, as text, is connected.
+    pub func hasName(name: string): bool {
+        for (f in self._faces.values()) { if (f.name == name) { return true; } }
         return false;
+    }
+    ## Whether all peers have told what they have, and no others were heard of.
+    pub func isSettled(): bool {
+        if (self._gossip.hasFound()) { return false; }
+        for (f in self._faces.values()) { if (not f.isSettled) { return false; } }
+        return true;
     }
 
     safe modifier func _send(face: int, m: NetworkMessage): void { self._output.push(Output(face, m)); }
@@ -277,29 +405,103 @@ pub class RouterTables {
         let d = Declare(interest, kind, id, Some(fullExpr(key)), what.complete, what.distance);
         self._send(face, NetworkMessage.Declaration(d));
     }
+    ## Where others can reach this node.
+    pub safe func setLocators(locators: list[string]): void {
+        let g = self._gossip;
+        g.setLocators(locators);
+        match self._graph { Some(x) => { x.setLocators(locators); }, None => {} }
+    }
+    ## Nodes that this peer heard of, and could connect to.
+    pub safe func takeFound(): list[Found] {
+        let g = self._gossip;
+        return g.takeFound();
+    }
+    # What there is to say about nodes and who is connected to whom.
+    safe modifier func _tellStates(): void {
+        let g = self._gossip;
+        var all: list[StatesOut] = g.takeOutput();
+        match self._graph { Some(x) => { for (o in x.takeOutput()) { all.push(o); } }, None => {} }
+        for (o in all) {
+            self._send(o.face, NetworkMessage.Administration(Admin(ADMIN_LINK_STATE, ADMIN_QOS, linkStatesToView(o.states))));
+        }
+    }
 
     # ---- faces ----
 
+    func _regionOf(role: int): int {
+        if (role == CLIENT) { return CLIENTS; }
+        return if (role == ROUTER and self.role == ROUTER) { ROUTERS } else { PEERS };
+    }
     pub safe modifier func addFace(id: ZenohId, role: int): int {
         let n = self._nextFace;
         self._nextFace = n + 1;
-        self._faces.set(n, Face(n, id, role));
+        let region = self._regionOf(role);
+        let isBetweenPeers = self.role == PEER and role == PEER;
+        let f = Face(n, id, role, region, not isBetweenPeers);
+        self._faces.set(n, f);
+        if (region == CLIENTS) { return n; }
+        self._routes.clear();
+        if (region == ROUTERS) {
+            let g: RouterGraph = self._graph!;
+            g.addLink(n, id);
+        } else {
+            let g = self._gossip;
+            g.addLink(n, id, role);
+        }
+        self._tellStates();
+        if (self.role == PEER) {
+            f.wishes.set(UNASKED, Wish(UNASKED, WANTS_ALL, None));
+            for (kind in [SUBSCRIBERS, QUERYABLES, TOKENS]) { self._tellAll(kind, f, UNASKED, true, None); }
+            if (role == PEER) {
+                self._send(n, NetworkMessage.Declaration(Declare(0, DECLARE_FINAL, 0, None)));
+            } else {
+                for (c in self._faces.values()) {
+                    if (c.region == CLIENTS) { for (w in c.wishes.values()) { self._ask(f, c.number, w, true, None); } }
+                }
+            }
+        }
         return n;
     }
     ## The face is gone, with all that it had. Queries that it was to answer are done.
     pub safe modifier func removeFace(number: int): void {
         match self._faces.remove(number) {
             Some(f) => {
+                if (f.region != CLIENTS) { self._routes.clear(); }
+                if (f.region == ROUTERS) {
+                    let g: RouterGraph = self._graph!;
+                    self._routersGone(g.removeLink(number));
+                } else if (f.region == PEERS) {
+                    let g = self._gossip;
+                    g.removeLink(number);
+                }
+                self._tellStates();
                 for (kind in [SUBSCRIBERS, QUERYABLES, TOKENS]) {
                     for (id in f.parts[kind].has.keys()) {
                         let d: Declared = f.parts[kind].has.get(id).unwrap();
-                        self._indexes[kind].remove(d.key, number, id);
+                        self._indexes[kind].remove(d.key, number, id, "");
                         self._changed(kind, d.key);
                     }
                 }
                 for (p in f.pending.values()) { self._answered(p); }
+                for (a in f.asked.values()) { self._told(a); }
+                if (self.role == PEER and f.region == CLIENTS) { for (w in f.wishes.values()) { self._askNoMore(number, w.id); } }
             }
             None => {}
+        }
+    }
+    safe modifier func _routersGone(names: list[string]): void {
+        for (name in names) {
+            match self._theirs.remove(name) {
+                Some(has) => {
+                    for (kind in [SUBSCRIBERS, QUERYABLES, TOKENS]) {
+                        for (key in has.parts[kind].keys()) {
+                            self._indexes[kind].remove(key, 0, 0, name);
+                            self._changed(kind, key);
+                        }
+                    }
+                }
+                None => {}
+            }
         }
     }
 
@@ -319,11 +521,174 @@ pub class RouterTables {
                     }
                     NetworkMessage.Wish(i) => { self._wishIn(f, i); }
                     NetworkMessage.Declaration(d) => { self._declarationIn(f, d); }
-                    NetworkMessage.Admin => {}
+                    NetworkMessage.Administration(a) => { if (a.id == ADMIN_LINK_STATE) { self._statesIn(f, a); } }
                 }
             }
             None => {}
         }
+    }
+    safe modifier func _statesIn(f: Face, a: Admin): void {
+        if (f.region == CLIENTS) { return; }
+        let states = readLinkStates(a.data);
+        if (f.region == ROUTERS) {
+            let g: RouterGraph = self._graph!;
+            self._routersGone(g.statesIn(f.number, states));
+        } else {
+            let g = self._gossip;
+            g.statesIn(f.number, states);
+        }
+        self._tellStates();
+    }
+
+    # ---- among routers ----
+
+    # A router declares something on its own behalf, or passes on what another one did: along the tree of the router that has it.
+    safe modifier func _declaredByRouter(f: Face, d: Declare): void {
+        let graph: RouterGraph = self._graph!;
+        let tree = graph.numberFor(f.number, d.node);
+        # (0 is this router itself)
+        if (tree <= 0) { return; }
+        let name = graph.nameOf(tree);
+        let kind = (d.kind - DECLARE_SUBSCRIBER) >> 1;
+        if (d.key == None) { throw ZenohError(E_ZENOH_PROTOCOL, "a router's declaration has no key expression"); }
+        let key = f.names.spelledOut(d.key!);
+        if (not self._theirs.contains(name)) { self._theirs.set(name, RouterHas()); }
+        let has: RouterHas = self._theirs.get(name).unwrap();
+        let isThere = (d.kind & 1) == 0;
+        match has.parts[kind].get(key) {
+            Some(old) => {
+                if (isThere and old.complete == d.complete and old.distance == d.distance) { return; }
+                self._indexes[kind].remove(key, 0, 0, name);
+            }
+            None => { if (not isThere) { return; } }
+        }
+        if (isThere) {
+            let what = Declared(key, d.complete, d.distance);
+            has.parts[kind].set(key, what);
+            self._indexes[kind].add(Holder(ROUTERS, 0, 0, name, what));
+        } else {
+            let old = has.parts[kind].remove(key);
+        }
+        for (n in graph.childrenOf(tree)) { if (n != f.number) { self._announceTo(n, d.kind, tree, key, d.complete, d.distance); } }
+        self._changed(kind, key);
+    }
+    safe modifier func _announceTo(face: int, declaration: int, tree: int, key: string, complete: bool, distance: int): void {
+        let d = Declare(-1, declaration, 0, Some(fullExpr(key)), complete, distance, tree);
+        self._send(face, NetworkMessage.Declaration(d));
+    }
+    # What this router's clients and peers have for a key expression may have changed: all routers are to know.
+    safe modifier func _announce(kind: int, key: string): void {
+        let graph: RouterGraph = self._graph!;
+        var out: Summary? = None;
+        for (h in self._indexes[kind].at(key)) { if (h.region != ROUTERS) { out = joined(out, h.what.complete, h.what.distance); } }
+        let known = self._announced.parts[kind].get(key);
+        match out {
+            Some(s) => {
+                match known { Some(k) => { if (k.complete == s.complete and k.distance == s.distance) { return; } }, None => {} }
+                self._announced.parts[kind].set(key, Declared(key, s.complete, s.distance));
+                for (n in graph.childrenOf(0)) { self._announceTo(n, DECLARE_SUBSCRIBER + 2 * kind, 0, key, s.complete, s.distance); }
+            }
+            None => {
+                if (known == None) { return; }
+                let old = self._announced.parts[kind].remove(key);
+                for (n in graph.childrenOf(0)) { self._announceTo(n, UNDECLARE_SUBSCRIBER + 2 * kind, 0, key, false, 0); }
+            }
+        }
+    }
+    # The routers are connected in another way: the trees are other ones, and who is new in one has to be told what its root has.
+    safe modifier func _regrow(): void {
+        let graph: RouterGraph = self._graph!;
+        self._routes.clear();
+        for (g in graph.grow()) {
+            let has: RouterHas? = if (g.number == 0) { Some(self._announced) } else { self._theirs.get(g.root) };
+            match has {
+                Some(h) => {
+                    for (kind in [SUBSCRIBERS, QUERYABLES, TOKENS]) {
+                        for (d in h.parts[kind].values()) {
+                            for (n in g.faces) { self._announceTo(n, DECLARE_SUBSCRIBER + 2 * kind, g.number, d.key, d.complete, d.distance); }
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    # ---- a peer's questions to routers ----
+
+    # Pass a client's wish on to a router.
+    safe modifier func _ask(f: Face, client: int, w: Wish, lasting: bool, waiting: Waiting?): void {
+        let router = f;
+        let id = router.fresh();
+        router.asked.set(id, Asked(client, w, lasting, waiting));
+        let key: WireExpr? = match w.key { Some(k) => Some(fullExpr(k)), None => None };
+        let mode = if (lasting) { MODE_CURRENT_FUTURE } else { MODE_CURRENT };
+        self._send(router.number, NetworkMessage.Wish(Interest(id, mode, w.wants & WANTS_ALL, key)));
+    }
+    # The client does not wish it any more.
+    safe modifier func _askNoMore(client: int, wish: int): void {
+        for (f in self._faces.values()) {
+            for (id in f.asked.keys()) {
+                let a: Asked = f.asked.get(id).unwrap();
+                if (a.face == client and a.wish.id == wish) {
+                    let old = f.asked.remove(id);
+                    if (a.lasting) {
+                        self._send(f.number, NetworkMessage.Wish(Interest(id, MODE_FINAL, 0, None)));
+                        self._forgetUnasked(f);
+                    }
+                }
+            }
+        }
+    }
+    # A router says no more about what nobody asks it for.
+    safe modifier func _forgetUnasked(f: Face): void {
+        for (kind in [SUBSCRIBERS, QUERYABLES, TOKENS]) {
+            for (id in f.parts[kind].has.keys()) {
+                let d: Declared = f.parts[kind].has.get(id).unwrap();
+                var isAsked = false;
+                for (a in f.asked.values()) { if (a.lasting and (a.wish.wants & wantOf(kind)) != 0 and a.wish.covers(d.key)) { isAsked = true; } }
+                if (not isAsked) {
+                    let old = f.parts[kind].has.remove(id);
+                    self._indexes[kind].remove(d.key, f.number, id, "");
+                    self._changed(kind, d.key);
+                }
+            }
+        }
+    }
+    # A router has told all that was asked for, or is gone, or takes too long.
+    safe modifier func _told(a: Asked): void {
+        if (a.isTold) { return; }
+        let asked = a;
+        asked.told();
+        match a.waiting {
+            Some(w) => {
+                let left = w.left;
+                if (left.less() == 0) { self._sendIfThere(w.face, NetworkMessage.Declaration(Declare(w.interest, DECLARE_FINAL, 0, None))); }
+            }
+            None => {}
+        }
+        self._routes.clear();
+    }
+    # Whether a router has told all that it knows of one kind for a key expression. If not, it has to be sent everything.
+    func _hasTold(f: Face, kind: int, key: string): bool {
+        for (a in f.asked.values()) {
+            if (a.lasting and a.isTold and (a.wish.wants & wantOf(kind)) != 0) {
+                match a.wish.key { Some(k) => { if (includes(k, key)) { return true; } }, None => { return true; } }
+            }
+        }
+        return false;
+    }
+    # The routers and peers of a peer of which it does not know what they have.
+    func _unknown(kind: int, key: string): list[int] {
+        var out: list[int] = [];
+        if (self.role == PEER) {
+            for (f in self._faces.values()) {
+                if (f.region == PEERS) {
+                    if (if (f.role == ROUTER) { not self._hasTold(f, kind, key) } else { not f.isSettled }) { out.push(f.number); }
+                }
+            }
+        }
+        return out;
     }
 
     # ---- declarations ----
@@ -338,13 +703,42 @@ pub class RouterTables {
             face.names.unlearn(d.id);
             return;
         }
-        # (a client that was told all it wished for has nothing more to say about it)
-        if (d.kind == DECLARE_FINAL) { return; }
+        if (d.kind == DECLARE_FINAL) {
+            if (d.interest == 0 and not face.isSettled) {
+                face.settle();
+                self._routes.clear();
+            }
+            match face.asked.get(d.interest) {
+                Some(a) => {
+                    if (not a.lasting) { let old = face.asked.remove(d.interest); }
+                    self._told(a);
+                }
+                None => {}
+            }
+            return;
+        }
+        if (face.region == ROUTERS) {
+            self._declaredByRouter(face, d);
+            return;
+        }
         let kind = (d.kind - DECLARE_SUBSCRIBER) >> 1;
+        if (d.interest > 0 and (d.kind & 1) == 0) {
+            match face.asked.get(d.interest) {
+                Some(a) => {
+                    if (not a.lasting) {
+                        # (the answer to a client's question, and nothing that lasts)
+                        let key = face.names.spelledOut(d.key!);
+                        if (self._faces.contains(a.face)) { self._declare(a.face, a.wish.id, d.kind, 0, key, Summary(d.complete, d.distance)); }
+                        return;
+                    }
+                }
+                None => {}
+            }
+        }
         let part = face.parts[kind];
         match part.has.remove(d.id) {
             Some(old) => {
-                self._indexes[kind].remove(old.key, face.number, d.id);
+                self._indexes[kind].remove(old.key, face.number, d.id, "");
                 self._changed(kind, old.key);
             }
             None => {}
@@ -352,37 +746,35 @@ pub class RouterTables {
         if ((d.kind & 1) == 0) {
             let what = Declared(face.names.spelledOut(d.key!), d.complete, d.distance);
             part.has.set(d.id, what);
-            self._indexes[kind].add(Holder(face.number, d.id, what));
+            self._indexes[kind].add(Holder(face.region, face.number, d.id, "", what));
             self._changed(kind, what.key);
         }
     }
 
-    # Whether what `holder` has counts for `face`: what a face has itself is not told to it, except tokens.
-    func _counts(kind: int, holder: int, face: int): bool { return holder != face or kind == TOKENS; }
+    # Whether what `h` has counts for the face. Among clients, what a face has itself is not told to it, except tokens. In the
+    # other regions they know of each other.
+    func _counts(kind: int, h: Holder, f: Face): bool {
+        if (h.region != f.region) { return true; }
+        return f.region == CLIENTS and (h.face != f.number or kind == TOKENS);
+    }
 
     # What others have for this one key expression.
-    func _summaryAt(kind: int, face: int, key: string): Summary? {
+    func _summaryAt(kind: int, face: Face, key: string): Summary? {
         var out: Summary? = None;
         for (h in self._indexes[kind].at(key)) {
-            if (self._counts(kind, h.face, face)) {
-                out = match out {
-                    Some(s) => Some(s.joinedWith(h.what.complete, h.what.distance)),
-                    None => Some(Summary(h.what.complete, h.what.distance))
-                };
+            if (self._counts(kind, h, face)) {
+                out = joined(out, h.what.complete, h.what.distance);
             }
         }
         return out;
     }
     # What others have that matches a key expression, as if it were all for that one.
-    func _summaryOver(kind: int, face: int, key: string): Summary? {
+    func _summaryOver(kind: int, face: Face, key: string): Summary? {
         var out: Summary? = None;
         for (h in self._indexes[kind].matching(key)) {
-            if (self._counts(kind, h.face, face)) {
+            if (self._counts(kind, h, face)) {
                 let complete = h.what.complete and includes(h.what.key, key);
-                out = match out {
-                    Some(s) => Some(s.joinedWith(complete, h.what.distance)),
-                    None => Some(Summary(complete, h.what.distance))
-                };
+                out = joined(out, complete, h.what.distance);
             }
         }
         return out;
@@ -394,17 +786,18 @@ pub class RouterTables {
         for (w in f.wishes.values()) {
             if ((w.wants & want) != 0) {
                 match w.aggregate() {
-                    Some(k) => { if (k == key) { return self._summaryOver(kind, f.number, key); } }
+                    Some(k) => { if (k == key) { return self._summaryOver(kind, f, key); } }
                     None => { if (w.covers(key)) { single = true; } }
                 }
             }
         }
-        if (single) { return self._summaryAt(kind, f.number, key); }
+        if (single) { return self._summaryAt(kind, f, key); }
         return None;
     }
     # What faces have for this key expression changed: tell those that wish to know.
     safe modifier func _changed(kind: int, key: string): void {
         if (kind == SUBSCRIBERS) { self._routes.clear(); }
+        if (self.role == ROUTER) { self._announce(kind, key); }
         for (f in self._faces.values()) {
             if (f.hasWishFor(kind)) {
                 self._refresh(kind, f, key);
@@ -453,6 +846,8 @@ pub class RouterTables {
 
     safe modifier func _wishIn(f: Face, i: Interest): void {
         let face = f;
+        # (routers tell each other everything)
+        if (face.region == ROUTERS) { return; }
         if (i.mode == MODE_FINAL) {
             match face.wishes.remove(i.id) {
                 Some(w) => {
@@ -469,36 +864,51 @@ pub class RouterTables {
                 }
                 None => {}
             }
+            if (self.role == PEER) { self._askNoMore(face.number, i.id); }
             return;
         }
         let key: string? = match i.key { Some(k) => Some(face.names.spelledOut(k)), None => None };
-        let w = Wish(i.id, i.wants, key);
+        # (peers want to know each key expression)
+        let w = Wish(i.id, if (face.region == PEERS) { i.wants & WANTS_ALL } else { i.wants }, key);
         let lasting = (i.mode & MODE_FUTURE) != 0;
         if (lasting) { face.wishes.set(i.id, w); }
-        if ((i.mode & MODE_CURRENT) == 0) { return; }
-        for (kind in [SUBSCRIBERS, QUERYABLES, TOKENS]) {
-            if ((i.wants & wantOf(kind)) != 0) {
-                match w.aggregate() {
-                    Some(k) => {
-                        match self._summaryOver(kind, face.number, k) {
-                            Some(s) => { self._tellNow(kind, face, i.id, lasting, k, s); }
-                            None => {}
-                        }
-                    }
-                    None => {
-                        let there = match key { Some(k) => self._indexes[kind].matching(k), None => self._indexes[kind].all() };
-                        var done: dict[string, bool] = {};
-                        for (h in there) {
-                            if (self._counts(kind, h.face, face.number) and not done.contains(h.what.key)) {
-                                done.set(h.what.key, true);
-                                self._tellNow(kind, face, i.id, lasting, h.what.key, self._summaryAt(kind, face.number, h.what.key)!);
+        let isCurrent = (i.mode & MODE_CURRENT) != 0;
+        if (isCurrent) {
+            for (kind in [SUBSCRIBERS, QUERYABLES, TOKENS]) {
+                if ((i.wants & wantOf(kind)) != 0) {
+                    match w.aggregate() {
+                        Some(k) => {
+                            match self._summaryOver(kind, face, k) {
+                                Some(s) => { self._tellNow(kind, face, i.id, lasting, k, s); }
+                                None => {}
                             }
                         }
+                        None => { self._tellAll(kind, face, i.id, lasting, key); }
                     }
                 }
             }
         }
-        self._send(face.number, NetworkMessage.Declaration(Declare(i.id, DECLARE_FINAL, 0, None)));
+        # A peer has to ask its routers. For what there is now, one of them is enough.
+        var routers: list[Face] = [];
+        if (self.role == PEER and face.region == CLIENTS) {
+            for (f in self._faces.values()) { if (f.role == ROUTER and (lasting or routers.length() == 0)) { routers.push(f); } }
+        }
+        let waiting: Waiting? = if (isCurrent and routers.length() > 0) {
+            Some(Waiting(face.number, i.id, self._now + ASK_TIMEOUT, Remaining(routers.length())))
+        } else { None };
+        for (f in routers) { self._ask(f, face.number, w, lasting, waiting); }
+        if (isCurrent and routers.length() == 0) { self._send(face.number, NetworkMessage.Declaration(Declare(i.id, DECLARE_FINAL, 0, None))); }
+    }
+    # Tell a face all that others have of one kind, or what of it matches a key expression.
+    safe modifier func _tellAll(kind: int, f: Face, interest: int, lasting: bool, key: string?): void {
+        let there = match key { Some(k) => self._indexes[kind].matching(k), None => self._indexes[kind].all() };
+        var done: dict[string, bool] = {};
+        for (h in there) {
+            if (self._counts(kind, h, f) and not done.contains(h.what.key)) {
+                done.set(h.what.key, true);
+                self._tellNow(kind, f, interest, lasting, h.what.key, self._summaryAt(kind, f, h.what.key)!);
+            }
+        }
     }
     safe modifier func _tellNow(kind: int, f: Face, interest: int, lasting: bool, key: string, s: Summary): void {
         var id = 0;
@@ -513,60 +923,116 @@ pub class RouterTables {
 
     # ---- samples ----
 
-    safe modifier func _pushIn(f: Face, p: Push): void {
-        let key = f.names.spelledOut(p.key);
-        var to: list[int] = [];
-        match self._routes.get(key) {
-            Some(known) => { to = known; }
-            None => {
-                for (h in self._indexes[SUBSCRIBERS].matching(key)) { if (not to.contains(h.face)) { to.push(h.face); } }
-                if (self._routes.length() >= 16384) { self._routes.clear(); }
-                self._routes.set(key, to);
+    # Which router's tree a message from a face goes along: 0 is this router's; -1 when it is not known.
+    func _treeOf(f: Face, node: int): int {
+        if (f.region != ROUTERS) { return 0; }
+        match self._graph { Some(g) => { return g.numberFor(f.number, node); }, None => { return 0 - 1; } }
+    }
+    # A peer can be connected to several routers. What travels between it and other routers does so by way of one of them.
+    func _isGateway(f: Face, tree: int, peer: string): bool {
+        let source = match self._graph { Some(g) => if (f.region == ROUTERS) { g.nameOf(tree) } else { f.name }, None => "" };
+        return self._gossip.isGatewayFor(peer, source);
+    }
+    func _routeOf(f: Face, tree: int, key: string): Route {
+        var faces: list[int] = [];
+        var routers: list[int] = [];
+        for (h in self._indexes[SUBSCRIBERS].matching(key)) {
+            if (h.region == ROUTERS) {
+                let graph: RouterGraph = self._graph!;
+                let n = graph.towards(tree, h.router);
+                if (n >= 0 and not routers.contains(n)) { routers.push(n); }
+            } else if ((h.region != f.region or f.region == CLIENTS) and not faces.contains(h.face)) {
+                faces.push(h.face);
             }
         }
-        if (to.length() == 0 or (to.length() == 1 and to[0] == f.number)) { return; }
+        if (f.region != PEERS) { for (n in self._unknown(SUBSCRIBERS, key)) { if (not faces.contains(n)) { faces.push(n); } } }
+        return Route(faces, routers);
+    }
+
+    safe modifier func _pushIn(f: Face, p: Push): void {
+        let key = f.names.spelledOut(p.key);
+        let tree = self._treeOf(f, p.node);
+        if (tree < 0) { return; }
+        let from_ = if (f.region == ROUTERS) { 8 + tree } else { f.region };
+        if (not self._routes.contains(from_)) { self._routes.set(from_, Routes()); }
+        let known: Routes = self._routes.get(from_).unwrap();
+        var route: Route? = known.get(key);
+        if (route == None) {
+            route = Some(self._routeOf(f, tree, key));
+            known.set(key, route!);
+        }
+        let to: Route = route!;
+        if (to.routers.length() == 0 and (to.faces.length() == 0 or (to.faces.length() == 1 and to.faces[0] == f.number))) { return; }
         var body = p.body;
-        let stamped = match body.timestamp { Some(t) => self._clock.saw(t, self._wall), None => false };
-        if (not stamped) { body = body.stamped(self._clock.stamp(self._wall)); }
+        if (self.role == ROUTER) {
+            let stamped = match body.timestamp { Some(t) => self._clock.saw(t, self._wall), None => false };
+            if (not stamped) { body = body.stamped(self._clock.stamp(self._wall)); }
+        }
         let m = NetworkMessage.Data(Push(fullExpr(key), p.qos, body));
-        for (n in to) { if (n != f.number) { self._send(n, m); } }
+        for (n in to.faces) {
+            if (n != f.number and (f.region != ROUTERS or self._mayPass(f, tree, n))) { self._send(n, m); }
+        }
+        if (to.routers.length() > 0 and (f.region != PEERS or self._isGateway(f, tree, f.name))) {
+            # (not `if (tree == 0) { m } else {..}`: see CLAUDE.md, pitfalls)
+            let r = NetworkMessage.Data(Push(fullExpr(key), p.qos, body, tree));
+            for (n in to.routers) { if (n != f.number) { self._send(n, r); } }
+        }
+    }
+    # Whether what came from a router may go to one of this router's faces.
+    func _mayPass(f: Face, tree: int, to: int): bool {
+        match self._faces.get(to) {
+            Some(t) => { return t.region != PEERS or self._isGateway(f, tree, t.name); }
+            None => { return false; }
+        }
     }
 
     # ---- queries ----
 
+    # Whom of a region to ask. `candidates` has the faces with queryables, whether one of them has all there is, and how near the
+    # nearest such is; `unknown`, those of which it is not known.
+    func _chosen(target: int, candidates: dict[int, Summary], unknown: list[int]): list[int] {
+        var out: list[int] = [];
+        if (target == TARGET_BEST_MATCHING) {
+            var nearest = 0 - 1;
+            var distance = 0;
+            for (n in candidates.keys()) {
+                let s: Summary = candidates.get(n).unwrap();
+                if (s.complete and (nearest < 0 or s.distance < distance)) {
+                    nearest = n;
+                    distance = s.distance;
+                }
+            }
+            if (nearest >= 0) { return [nearest]; }
+        }
+        for (n in candidates.keys()) { if (target != TARGET_ALL_COMPLETE or candidates.get(n).unwrap().complete) { out.push(n); } }
+        for (n in unknown) { if (not out.contains(n)) { out.push(n); } }
+        return out;
+    }
+
     safe modifier func _requestIn(f: Face, q: Request): void {
         let key = f.names.spelledOut(q.key);
-        # For each face that has queryables for it, whether one of them has all there is, and how near the nearest such is.
-        var candidates: dict[int, Summary] = {};
+        let tree = self._treeOf(f, q.node);
+        var among: list[dict[int, Summary]] = [{}, {}, {}];
+        let isGateway = f.region != PEERS or self.role == PEER or self._isGateway(f, tree, f.name);
         for (h in self._indexes[QUERYABLES].matching(key)) {
-            if (h.face != f.number) {
+            var face = h.face;
+            var distance = h.what.distance;
+            if (h.region == ROUTERS) {
+                let graph: RouterGraph = self._graph!;
+                face = if (isGateway) { graph.towards(tree, h.router) } else { 0 - 1 };
+                distance = graph.distanceTo(h.router);
+            } else if (h.region == f.region and f.region != CLIENTS or f.region == ROUTERS and not self._mayPass(f, tree, face)) {
+                face = 0 - 1;
+            }
+            if (face != f.number and self._faces.contains(face)) {
                 let complete = h.what.complete and includes(h.what.key, key);
-                let s: Summary = match candidates.get(h.face) {
-                    Some(before) => before.joinedWith(complete, h.what.distance),
-                    None => Summary(complete, h.what.distance)
-                };
-                candidates.set(h.face, s);
+                among[h.region].set(face, joined(among[h.region].get(face), complete, distance)!);
             }
         }
         var to: list[int] = [];
-        if (q.target != TARGET_ALL_COMPLETE) { to = candidates.keys(); }
-        if (q.target != TARGET_ALL_COMPLETE and q.target != TARGET_BEST_MATCHING) {
-            # (all)
-        } else {
-            var nearest = 0 - 1;
-            var distance = 0;
-            var complete: list[int] = [];
-            for (n in candidates.keys()) {
-                let s: Summary = candidates.get(n).unwrap();
-                if (s.complete) {
-                    complete.push(n);
-                    if (nearest < 0 or s.distance < distance) {
-                        nearest = n;
-                        distance = s.distance;
-                    }
-                }
-            }
-            if (q.target == TARGET_ALL_COMPLETE) { to = complete; } else if (nearest >= 0) { to = [nearest]; }
+        for (region in [ROUTERS, PEERS, CLIENTS]) {
+            let unknown = if (region == PEERS and f.region == CLIENTS) { self._unknown(QUERYABLES, key) } else { [] };
+            for (n in self._chosen(q.target, among[region], unknown)) { to.push(n); }
         }
         if (to.length() == 0) {
             self._send(f.number, NetworkMessage.AnswersEnd(ResponseFinal(q.id, q.qos)));
@@ -578,7 +1044,8 @@ pub class RouterTables {
             let face: Face = self._faces.get(n).unwrap();
             let id = face.fresh();
             face.pending.set(id, Pending(f.number, q.id, q.qos, deadline, left));
-            let m = Request(id, fullExpr(key), q.qos, q.target, q.budget, q.timeout, q.body);
+            let node = if (face.region == ROUTERS) { tree } else { 0 };
+            let m = Request(id, fullExpr(key), q.qos, q.target, q.budget, q.timeout, q.body, node);
             self._send(n, NetworkMessage.Query(m));
         }
     }
@@ -606,6 +1073,21 @@ pub class RouterTables {
 
     ## Time has passed (tell it with `setTime` first): faces may have let a query wait for too long.
     pub safe modifier func tick(): void {
+        match self._graph { Some(g) => { if (g.isStale()) { self._regrow(); } }, None => {} }
+        for (f in self._faces.values()) {
+            for (id in f.asked.keys()) {
+                let a: Asked = f.asked.get(id).unwrap();
+                match a.waiting {
+                    Some(w) => {
+                        if (not a.isTold and self._now >= w.deadline) {
+                            if (not a.lasting) { let old = f.asked.remove(id); }
+                            self._told(a);
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
         for (f in self._faces.values()) {
             for (id in f.pending.keys()) {
                 let p: Pending = f.pending.get(id).unwrap();

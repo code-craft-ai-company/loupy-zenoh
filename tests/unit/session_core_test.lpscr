@@ -31,7 +31,7 @@ safe func sent(edits s: SessionCore): string {
             NetworkMessage.Declaration(d) => {
                 out.push("declare " + d.kind.to_string() + " " + d.id.to_string() + (match d.key { Some(k) => " " + keyText(k), None => "" }));
             }
-            NetworkMessage.Admin => {}
+            NetworkMessage.Administration(a) => {}
         }
     }
     return out.join(", ");

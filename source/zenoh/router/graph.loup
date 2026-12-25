@@ -1,0 +1,395 @@
+@mode(host.dual)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+# Ports: zenoh/src/net/protocol/network.rs (partial)
+
+# The routers that are connected to each other, directly or not. All of them know the whole graph, and compute the same tree
+# from each router: what a router has to say to all others goes along its tree, so that it comes to each of them once, however
+# they are connected.
+
+from zenoh.protocol.core import (ROUTER, ZenohId);
+from zenoh.protocol.linkstate import (LinkState);
+from zenoh.router.nodes import (Node, NodeLink, Nodes, StatesOut);
+
+const DEFAULT_COST: int = 100;
+const LOW: int = 0xFFFFFFFF;
+
+func turned(x: wrapping int, by: int): wrapping int {
+    let right = (x >> (64 - by)) & (((1 << by) - 1) as wrapping int);
+    return (x << by) | right;
+}
+# (one round of SipHash)
+func mixed(v: list[wrapping int]): list[wrapping int] {
+    var a = v[0] + v[1];
+    var b = turned(v[1], 13) ^ a;
+    a = turned(a, 32);
+    var c = v[2] + v[3];
+    var d = turned(v[3], 16) ^ c;
+    a = a + d;
+    d = turned(d, 21) ^ a;
+    c = c + b;
+    b = turned(b, 17) ^ c;
+    c = turned(c, 32);
+    return [a, b, c, d];
+}
+func wordOf(id: ZenohId, from_: int): wrapping int {
+    var out: wrapping int = 0 as wrapping int;
+    for (var i = from_ + 7; i >= from_; i = i - 1) {
+        let b = if (i < id.data.length()) { id.data[i] } else { 0 };
+        out = (out << 8) | (b as wrapping int);
+    }
+    return out;
+}
+# Whether an id comes before another one: byte by byte from the lowest.
+pub func idIsBefore(a: ZenohId, b: ZenohId): bool {
+    for (i in 0..16) {
+        let x = if (i < a.data.length()) { a.data[i] } else { 0 };
+        let y = if (i < b.data.length()) { b.data[i] } else { 0 };
+        if (x != y) { return x < y; }
+    }
+    return false;
+}
+## The low 32 bits of the hash of two ids (SipHash-1-3), the same for both orders. It makes the costs of connections differ, so
+## that there is one cheapest way, which all routers find.
+pub func pairHash(a: ZenohId, b: ZenohId): int {
+    let first = if (idIsBefore(b, a)) { b } else { a };
+    let second = if (idIsBefore(b, a)) { a } else { b };
+    var v: list[wrapping int] = [0x736f6d6570736575 as wrapping int, 0x646f72616e646f6d as wrapping int,
+        0x6c7967656e657261 as wrapping int, 0x7465646279746573 as wrapping int];
+    let words: list[wrapping int] = [wordOf(first, 0), wordOf(first, 8), wordOf(second, 0), wordOf(second, 8),
+        (32 << 56) as wrapping int];
+    for (m in words) {
+        v[3] = v[3] ^ m;
+        v = mixed(v);
+        v[0] = v[0] ^ m;
+    }
+    v[2] = v[2] ^ (0xff as wrapping int);
+    for (i in 0..3) { v = mixed(v); }
+    let out = v[0] ^ v[1] ^ v[2] ^ v[3];
+    return (out as int) & LOW;
+}
+
+pub class Edge {
+    pub let a: int;
+    pub let b: int;
+    pub let cost: float;
+    pub func constructor(a: int, b: int, cost: float) {
+        self.a = a;
+        self.b = b;
+        self.cost = cost;
+    }
+}
+## The cheapest ways from `root` to the nodes with numbers below `count`: for each the node before it (-1: none, or no way),
+## and what the way costs (below 0: no way).
+pub class Ways {
+    pub let before: list[int];
+    pub let costs: list[float];
+    pub func constructor(root: int, count: int, edges: list[Edge]) {
+        let none: float = 0.0 - 1.0;
+        var next: list[list[int]] = [];
+        var before: list[int] = [];
+        var costs: list[float] = [];
+        var done: list[bool] = [];
+        for (i in 0..count) {
+            next.push([]);
+            before.push(0 - 1);
+            costs.push(none);
+            done.push(false);
+        }
+        for (i in 0..edges.length()) {
+            next[edges[i].a].push(i);
+            next[edges[i].b].push(i);
+        }
+        costs[root] = 0.0;
+        while (true) {
+            var at = 0 - 1;
+            for (i in 0..count) {
+                if (not done[i] and costs[i] >= 0.0 and (at < 0 or costs[i] < costs[at])) { at = i; }
+            }
+            if (at < 0) { break; }
+            done[at] = true;
+            for (e in next[at]) {
+                let edge = edges[e];
+                let to = if (edge.a == at) { edge.b } else { edge.a };
+                let cost = costs[at] + edge.cost;
+                if (not done[to] and (costs[to] < 0.0 or cost < costs[to])) {
+                    costs[to] = cost;
+                    before[to] = at;
+                }
+            }
+        }
+        self.before = before;
+        self.costs = costs;
+    }
+}
+
+# The tree from one router, as seen from here: the faces to which this router passes on what comes along it, and the face
+# in the direction of each router (-1: none).
+class Tree {
+    pub let root: string;
+    pub let children: list[int];
+    pub let directions: list[int];
+    pub func constructor(root: string, children: list[int], directions: list[int]) {
+        self.root = root;
+        self.children = children;
+        self.directions = directions;
+    }
+}
+## The tree from this router now also goes to these faces, which have to be told all that is known of what the root has.
+pub class Grown {
+    pub let root: string;
+    pub let number: int;
+    pub let faces: list[int];
+    pub func constructor(root: string, number: int, faces: list[int]) {
+        self.root = root;
+        self.number = number;
+        self.faces = faces;
+    }
+}
+
+pub class RouterGraph {
+    let _nodes: Nodes;
+    # By the root's number.
+    var _trees: list[Tree?];
+    var _costs: list[float];
+    let _hashes: dict[string, int];
+    var _isStale: bool;
+
+    pub func constructor(id: ZenohId) {
+        self._nodes = Nodes(id, ROUTER, false);
+        self._trees = [Some(Tree(id.text(), [], [0 - 1]))];
+        self._costs = [0.0];
+        self._hashes = {};
+        self._isStale = false;
+    }
+    pub safe func setLocators(locators: list[string]): void { self._nodes.own.setLocators(Some(locators)); }
+    pub safe modifier func takeOutput(): list[StatesOut] { return self._nodes.takeOutput(); }
+
+    # A node's locators are for its neighbours' neighbours, not farther.
+    func _state(n: Node, withId: bool, withLinks: bool): LinkState {
+        let near = n.number == 0 or self._nodes.isLinked(n.name);
+        return self._nodes.state(n, withId, withLinks, near);
+    }
+
+    ## A router is connected at a face now.
+    pub safe modifier func addLink(face: int, id: ZenohId): void {
+        let name = id.text();
+        let own = self._nodes.own;
+        self._nodes.links.set(face, NodeLink(face, name, ROUTER));
+        let known = self._nodes.find(name);
+        let node: Node = match known { Some(n) => n, None => self._nodes.add(id, ROUTER, 0) };
+        own.linkTo(name);
+        own.changed();
+        self._isStale = true;
+        for (l in self._nodes.links.values()) {
+            if (l.face != face) {
+                var states: list[LinkState] = [];
+                if (known == None) { states.push(self._state(node, true, false)); }
+                states.push(self._state(own, false, true));
+                self._nodes.send(l.face, states);
+            }
+        }
+        var all: list[LinkState] = [];
+        for (n in self._nodes.all()) { all.push(self._state(n, true, true)); }
+        self._nodes.send(face, all);
+    }
+    ## The router at the face is gone. The routers to which there is no way any more are returned.
+    pub safe modifier func removeLink(face: int): list[string] {
+        match self._nodes.links.remove(face) {
+            Some(l) => {
+                let own = self._nodes.own;
+                own.unlink(l.name);
+                self._isStale = true;
+                let gone = self._dropDetached();
+                own.changed();
+                for (other in self._nodes.links.values()) { self._nodes.send(other.face, [self._state(own, false, true)]); }
+                return gone;
+            }
+            None => { return []; }
+        }
+    }
+    safe modifier func _dropDetached(): list[string] {
+        var seen: dict[string, bool] = {};
+        var left: list[string] = [self._nodes.own.name];
+        while (left.length() > 0) {
+            let name: string = left.pop();
+            if (not seen.contains(name)) {
+                match self._nodes.find(name) {
+                    Some(n) => {
+                        seen.set(name, true);
+                        for (to in n.links.keys()) { left.push(to); }
+                    }
+                    None => {}
+                }
+            }
+        }
+        var gone: list[string] = [];
+        for (n in self._nodes.all()) { if (not seen.contains(n.name)) { gone.push(n.name); } }
+        for (name in gone) { self._nodes.remove(name); }
+        return gone;
+    }
+
+    ## States came from a face. The routers to which there is no way any more are returned.
+    pub safe modifier func statesIn(face: int, states: list[LinkState]): list[string] {
+        var fresh: list[string] = [];
+        var updated: list[string] = [];
+        var from_ = "";
+        match self._nodes.links.get(face) { Some(l) => { from_ = l.name; }, None => { return []; } }
+        for (h in self._nodes.heard(face, states)) {
+            var isNews = false;
+            match self._nodes.find(h.name) {
+                Some(n) => {
+                    if (n.version < h.version and n.number != 0) {
+                        isNews = true;
+                        if (n.version == 0) { fresh.push(h.name); } else if (not updated.contains(h.name)) { updated.push(h.name); }
+                        n.setVersion(h.version);
+                        n.setKind(h.role, h.isGateway);
+                        match h.locators { Some(x) => { n.setLocators(h.locators); }, None => {} }
+                        n.setLinks(h.links);
+                    }
+                }
+                None => {
+                    isNews = true;
+                    let n = self._nodes.add(h.id, h.role, h.version);
+                    n.setKind(h.role, h.isGateway);
+                    n.setLocators(h.locators);
+                    n.setLinks(h.links);
+                    fresh.push(h.name);
+                }
+            }
+            if (isNews) {
+                self._isStale = true;
+                for (id in h.ids) {
+                    if (self._nodes.find(id.text()) == None) {
+                        let n = self._nodes.add(id, ROUTER, 0);
+                        fresh.push(n.name);
+                    }
+                }
+            }
+        }
+        let gone = self._dropDetached();
+        # (all in one message: a node that came without its links would be dropped by the other side at once)
+        for (l in self._nodes.links.values()) {
+            var out: list[LinkState] = [];
+            for (name in fresh) {
+                match self._nodes.find(name) { Some(n) => { out.push(self._state(n, true, true)); }, None => {} }
+            }
+            if (l.name != from_) {
+                for (name in updated) {
+                    if (name != l.name) {
+                        match self._nodes.find(name) { Some(n) => { out.push(self._state(n, false, true)); }, None => {} }
+                    }
+                }
+            }
+            self._nodes.send(l.face, out);
+        }
+        return gone;
+    }
+
+    safe modifier func _cost(a: Node, b: Node): float {
+        let key = if (a.name < b.name) { a.name + " " + b.name } else { b.name + " " + a.name };
+        var hash = 0;
+        match self._hashes.get(key) {
+            Some(h) => { hash = h; }
+            None => {
+                hash = pairHash(a.id, b.id);
+                self._hashes.set(key, hash);
+            }
+        }
+        let one: int = a.links.get(b.name).unwrap();
+        let other: int = b.links.get(a.name).unwrap();
+        let cost = if (one == 0 and other == 0) { DEFAULT_COST } else if (one > other) { one } else { other };
+        return edgeCost(cost, hash);
+    }
+    ## Whether `grow` has something to do.
+    pub func isStale(): bool { return self._isStale; }
+    ## Compute the trees for the graph as it is now. Who is to be told more as they are other ones is returned.
+    pub safe modifier func grow(): list[Grown] {
+        self._isStale = false;
+        let nodes = self._nodes.all();
+        let count = self._nodes.range();
+        var edges: list[Edge] = [];
+        for (a in nodes) {
+            for (name in a.links.keys()) {
+                match self._nodes.find(name) {
+                    Some(b) => {
+                        if (a.number < b.number and b.links.contains(a.name)) { edges.push(Edge(a.number, b.number, self._cost(a, b))); }
+                    }
+                    None => {}
+                }
+            }
+        }
+        var before: dict[string, list[int]] = {};
+        for (t in self._trees) { match t { Some(x) => { before.set(x.root, x.children); }, None => {} } }
+        var faces: list[int] = [];
+        for (i in 0..count) { faces.push(0 - 1); }
+        for (n in nodes) { faces[n.number] = self._nodes.faceOf(n.name); }
+        var trees: list[Tree?] = [];
+        for (i in 0..count) { trees.push(None); }
+        var out: list[Grown] = [];
+        for (root in nodes) {
+            let ways = Ways(root.number, count, edges);
+            if (root.number == 0) { self._costs = ways.costs; }
+            var children: list[int] = [];
+            var directions: list[int] = [];
+            for (i in 0..count) {
+                if (ways.before[i] == 0 and faces[i] >= 0) { children.push(faces[i]); }
+                var at = i;
+                while (at >= 0 and ways.before[at] != 0) { at = ways.before[at]; }
+                # (what does not lie behind this router is reached by way of the one before it)
+                if (at < 0) { at = if (i == 0) { 0 - 1 } else { ways.before[0] }; }
+                directions.push(if (at < 0) { 0 - 1 } else { faces[at] });
+            }
+            trees[root.number] = Some(Tree(root.name, children, directions));
+            let old: list[int] = before.get(root.name).unwrap_or([]);
+            var added: list[int] = [];
+            for (f in children) { if (not old.contains(f)) { added.push(f); } }
+            if (added.length() > 0) { out.push(Grown(root.name, root.number, added)); }
+        }
+        self._trees = trees;
+        return out;
+    }
+
+    ## This router's number for the one that a message from the face is on behalf of; -1 when that is not known.
+    pub func numberFor(face: int, theirs: int): int {
+        match self._nodes.links.get(face) {
+            Some(l) => { return l.numbers.get(theirs).unwrap_or(0 - 1); }
+            None => { return 0 - 1; }
+        }
+    }
+    pub func nameOf(number: int): string {
+        match self._nodes.numbered(number) { Some(n) => { return n.name; }, None => { return ""; } }
+    }
+    pub func numberOf(name: string): int {
+        match self._nodes.find(name) { Some(n) => { return n.number; }, None => { return 0 - 1; } }
+    }
+    ## The faces to which what comes along a router's tree is passed on.
+    pub func childrenOf(tree: int): list[int] {
+        if (tree < 0 or tree >= self._trees.length()) { return []; }
+        match self._trees[tree] { Some(t) => { return t.children; }, None => { return []; } }
+    }
+    ## The face in the direction of a router, along a tree; -1 for none.
+    pub func towards(tree: int, name: string): int {
+        if (tree < 0 or tree >= self._trees.length()) { return 0 - 1; }
+        let to = self.numberOf(name);
+        match self._trees[tree] {
+            Some(t) => { return if (to < 0 or to >= t.directions.length()) { 0 - 1 } else { t.directions[to] }; }
+            None => { return 0 - 1; }
+        }
+    }
+    ## What the way to a router costs, in thousandths of what is counted between routers.
+    pub func distanceTo(name: string): int {
+        let n = self.numberOf(name);
+        if (n < 0 or n >= self._costs.length() or self._costs[n] < 0.0) { return 0x7FFFFFFF; }
+        return (self._costs[n] * 1000.0) as int;
+    }
+    pub func routers(): list[string] {
+        var out: list[string] = [];
+        for (n in self._nodes.all()) { out.push(n.name); }
+        return out;
+    }
+}
+
+pub func edgeCost(cost: int, hash: int): float {
+    return (cost as float) * (1.0 + 0.01 * ((hash as float) / 4294967295.0));
+}

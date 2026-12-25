@@ -1,0 +1,50 @@
+@mode(host.native)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+# Ports: commons/zenoh-util/src/net/mod.rs (partial)
+
+# The addresses of this machine: for nodes that listen on all of them, to tell others where. For Linux on x86_64.
+
+# Of what ioctl(fd, SIOCGIFCONF, ..) gives, the 8 bytes at `at`, which has to be below 1280; 0 after the last interface. An
+# interface takes 40 bytes: its name in 16, then the family in 2, 2 unused, and the address in 4.
+@unsafe("a system call that only writes to this function's own stack")
+func interfaceWord(fd: int, at: int): int {
+    var word: int = 0;
+    asm {
+        "mov r12, rsp"
+        "sub rsp, 1440"
+        "and rsp, -16"
+        "lea rdi, [rsp + 32]"
+        "xor eax, eax"
+        "mov ecx, 160"
+        "rep stosq"
+        "mov qword ptr [rsp], 1280"
+        "lea rdi, [rsp + 32]"
+        "mov qword ptr [rsp + 8], rdi"
+        "mov rdi, r8"
+        "mov esi, 0x8912"
+        "mov rdx, rsp"
+        "mov eax, 16"
+        "syscall"
+        "mov rax, qword ptr [rsp + 32 + r9]"
+        "mov rsp, r12"
+        out: word = "=a"
+        in: "r8" = fd, "r9" = at
+        clobbers: ["rcx", "rdx", "rsi", "rdi", "r11", "r12", "memory", "cc"]
+    }
+    return word;
+}
+
+## IPv4 addresses that others may reach this machine by: not its loopback's. `fd` is any socket.
+pub func ownAddresses(fd: int): list[string] {
+    var out: list[string] = [];
+    for (i in 0..32) {
+        let w = interfaceWord(fd, i * 40 + 16);
+        if ((w & 0xFFFF) == 2) {
+            let a = (w >> 32) & 0xFFFFFFFF;
+            let text = (a & 255).to_string() + "." + ((a >> 8) & 255).to_string() + "." + ((a >> 16) & 255).to_string() + "." + (a >> 24).to_string();
+            if ((a & 255) != 127 and (a & 0xFFFF) != 0xFEA9 and not out.contains(text)) { out.push(text); }
+        }
+    }
+    return out;
+}

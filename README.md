@@ -1,9 +1,9 @@
 # loupy-zenoh
 
-A port of [Eclipse Zenoh](https://zenoh.io) 1.10.2 to the Loup language: a client library, and a router for clients. Both speak
+A port of [Eclipse Zenoh](https://zenoh.io) 1.10.2 to the Loup language: a library for clients and peers, and a router. They speak
 Zenoh's own wire protocol (version 9) and are tested against Eclipse Zenoh's Python binding and router.
 
-It is a first version, and **a part of Zenoh**: clients and one router, over TCP. See [what is there](#what-is-there) before you
+It is a first version, and **a part of Zenoh**: clients, peers and routers, over TCP. See [what is there](#what-is-there) before you
 plan with it.
 
 ```loup
@@ -28,20 +28,24 @@ async func main(): Task[void] {
 }
 ```
 
+A peer needs no router. `SessionConfig(mode=PEER)` (`PEER` is in `zenoh.protocol.core`) listens, finds other peers and routers on
+the local network by multicast, and connects to them; `connect=[..]` names others, and `scouting=""` turns the looking off.
+
 ## What is there
 
 | | |
 |---|---|
 | Key expressions | all of canonical form, matching, inclusion; `$*`; checked against upstream's own cases |
-| Session (client) | put, delete, publishers, subscribers, queries with values and errors, queryables, liveliness tokens, attachments, encodings, priorities, block and drop, large messages, connecting again |
-| Router `zenohd` | carries all of that between clients; timestamps; query targets; wildcard routes; tells publishers whether anyone listens |
+| Session | as a client or as a peer: put, delete, publishers, subscribers, queries with values and errors, queryables, liveliness tokens, attachments, encodings, priorities, block and drop, large messages, connecting again |
+| Router `zenohd` | carries all of that between clients, peers and other routers, in any topology, and finds another way when a router goes; timestamps; query targets; wildcard routes; tells publishers whether anyone listens |
+| Finding others | by multicast (IPv4), and by gossip: peers tell each other of those they know |
 | Links | TCP |
 
-**Not there**: routers or peers connected to a router (`zenohd` refuses them), peer to peer sessions, finding routers by multicast
-(only the messages' encoding is there), TLS, QUIC, UDP, WebSocket and serial links, shared memory, authentication and access
+**Not there**: clients that find their router by multicast (they are told its address), regions and gateways other than the default ones,
+weights of links between routers in a configuration, TLS, QUIC, UDP, WebSocket and serial links, shared memory, authentication and access
 control, compression, storages, plugins, the REST API, configuration files, zenoh-ext, host names in locators (addresses only).
 
-Programs run on x86-64 Linux. Python and other clients must connect in *client* mode; the default of `zenoh.open` is *peer*.
+Programs run on x86-64 Linux.
 
 ## Build and try
 
@@ -52,12 +56,18 @@ tools/build.sh                  # build/zenohd, build/z_put, ...: static executa
 build/zenohd -l tcp/127.0.0.1:7447    # a router for this machine; without -l: port 7447 of all addresses
 build/z_sub 'demo/**'
 build/z_put demo/hello 'Hello'
+
+build/zenohd -l tcp/127.0.0.1:7448 -e tcp/127.0.0.1:7447    # a second router, connected to the first
+build/z_sub 'demo/**' peer                                 # a peer, which finds others itself
+build/z_put demo/hello 'Hello' peer,connect=tcp/127.0.0.1:7447
 ```
 
 `examples/` has `z_put`, `z_sub`, `z_get`, `z_queryable` and `z_liveliness`.
 
-Without `-l` the router listens on `tcp/[::]:7447`, as Zenoh's does; where there is no IPv6 say `-l tcp/0.0.0.0:7447`.
-`zenohd` has no authentication: whoever can reach its port can read and write everything.
+Without `-l` the router listens on `tcp/[::]:7447`, as Zenoh's does, or on `tcp/0.0.0.0:7447` where there is no IPv6. It answers
+nodes that look for routers on the local network, unless it is given `--no-multicast-scouting`.
+Nothing here has authentication: whoever can reach the port of a router, or of a peer, can read and write everything. A peer
+listens on a free port of all addresses if `listen` does not say otherwise.
 
 ## Test
 

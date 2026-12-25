@@ -1,7 +1,8 @@
 @mode(host.native)
 # SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
 
-# Two sessions of this port in one program, through a router: `two_sessions <router's locator>`. The last line is "ok" when
+# Two sessions of this port in one program, through a router: `two_sessions <router's locator>`; or as two peers:
+# `two_sessions peers`. The last line is "ok" when
 # all is as it should be. tests/interop/interop.py runs it with both routers.
 
 from core.time import (Duration, sleep);
@@ -9,9 +10,10 @@ from io.buffer import (BufferView);
 from system.text import (toBytes);
 from zenoh.error import (ZenohError);
 from zenoh.protocol.body import (Value);
-from zenoh.protocol.core import (Encoding, Qos);
+from zenoh.protocol.core import (Encoding, PEER, Qos);
 from zenoh.protocol.network import (TARGET_ALL);
 from zenoh.session.api import (GetOptions, PutOptions, Query, Queryable, Replies, Session, SessionConfig, Subscriber, openSession);
+from zenoh.session.arguments import (sessionConfigOf);
 from zenoh.session.core import (ONLY_REMOTE, ONLY_THIS_SESSION);
 from zenoh.session.types import (Sample);
 
@@ -137,9 +139,11 @@ async func asks(a: Session, b: Session, q: Queryable): Task[void] {
 }
 
 async func main(): Task[void] {
-    let c = SessionConfig(connect=[args()[0]]);
-    let a = await openSession(c);
-    let b = await openSession(c);
+    let how = args()[0];
+    var one = SessionConfig(connect=[how]);
+    if (how == "peers") { one = SessionConfig(mode=PEER, listen=["tcp/127.0.0.1:0"], scouting=""); }
+    let a = await openSession(one);
+    let b = await openSession(if (how == "peers") { SessionConfig(mode=PEER, listen=["tcp/127.0.0.1:0"], scouting="", connect=a.locators()) } else { one });
     await group {
         spawn a.run();
         spawn b.run();

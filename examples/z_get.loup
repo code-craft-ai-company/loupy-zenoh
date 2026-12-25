@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
 # Ports: examples/examples/z_get.rs
 
-# Ask, and print the answers: `z_get [selector] [router's locator] [timeout in milliseconds]`
+# Ask, and print the answers: `z_get [selector] [where] [timeout in milliseconds]`
 
 from system.text import (parseInt);
 from zenoh.protocol.body import (Value);
-from zenoh.session.api import (GetOptions, Session, SessionConfig, openSession);
+from zenoh.session.api import (GetOptions, Session, openSession);
+from zenoh.session.arguments import (sessionConfigOf);
 
 async func work(session: Session, selector: string, timeout: int): Task[void] {
     println("Sending Query '" + selector + "'...");
@@ -34,7 +35,7 @@ async func main(): Task[void] {
     let selector = if (a.length() > 0) { a[0] } else { "demo/example/**" };
     let router = if (a.length() > 1) { a[1] } else { "tcp/127.0.0.1:7447" };
     let timeout = if (a.length() > 2) { parseInt(a[2]).unwrap_or(10000) } else { 10000 };
-    let session = await openSession(SessionConfig(connect=[router]));
+    let session = await openSession(sessionConfigOf(router));
     await group {
         spawn session.run();
         spawn work(session, selector, timeout);

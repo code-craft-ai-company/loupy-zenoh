@@ -13,9 +13,9 @@ from zenoh.protocol.network import (DECLARE_KEYEXPR, DECLARE_QUERYABLE, DECLARE_
     TARGET_ALL_COMPLETE, TARGET_BEST_MATCHING, UNDECLARE_QUERYABLE, UNDECLARE_SUBSCRIBER, UNDECLARE_TOKEN, WANTS_AGGREGATE,
     WANTS_QUERYABLES, WANTS_SUBSCRIBERS, WANTS_TOKENS);
 from zenoh.router.clock import (HybridClock, ntpTime);
-from zenoh.router.tables import (Output, RouterTables);
+from zenoh.router.tables import (Output, Tables);
 
-safe func out(edits t: RouterTables): string {
+safe func out(edits t: Tables): string {
     var all: list[string] = [];
     for (o in t.takeOutput()) {
         let to = o.face.to_string() + ":";
@@ -34,8 +34,8 @@ safe func out(edits t: RouterTables): string {
     }
     return all.join(", ");
 }
-safe func withFaces(n: int): RouterTables {
-    let t = RouterTables(ZenohId.parse("f"));
+safe func withFaces(n: int): Tables {
+    let t = Tables(ZenohId.parse("f"));
     t.setTime(0, ntpTime(1700000000000000000));
     for (var i = 1; i <= n; i = i + 1) { let f = t.addFace(ZenohId.parse(i.to_string()), CLIENT); }
     return t;

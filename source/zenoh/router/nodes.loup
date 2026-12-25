@@ -1,0 +1,240 @@
+@mode(host.dual)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+# Ports: zenoh/src/net/protocol/network.rs (partial)
+# Ports: zenoh/src/net/protocol/gossip.rs (partial)
+
+# The nodes that a node knows of, as graph.loup and gossip.loup both keep them. Each node numbers those that it knows in its
+# own way: for each link there is what the numbers of the other side stand for.
+
+from zenoh.protocol.core import (ROUTER, ZenohId);
+from zenoh.protocol.linkstate import (LinkState);
+
+pub class Node {
+    pub let number: int;
+    pub let id: ZenohId;
+    ## The id as text: what nodes are looked up by.
+    pub let name: string;
+    pub var role: int;
+    ## 0: nothing was heard from the node, only of it.
+    pub var version: int;
+    pub var locators: list[string]?;
+    ## The nodes that it is connected to, and what it says that the connection costs (0: not said).
+    pub var links: dict[string, int];
+    pub var isGateway: bool;
+    pub func constructor(number: int, id: ZenohId, role: int, version: int) {
+        self.number = number;
+        self.id = id;
+        self.name = id.text();
+        self.role = role;
+        self.version = version;
+        self.locators = None;
+        self.links = {};
+        self.isGateway = false;
+    }
+    pub safe modifier func changed(): void { self.version = self.version + 1; }
+    pub safe modifier func linkTo(name: string): void { self.links.set(name, 0); }
+    pub safe modifier func unlink(name: string): void { let old = self.links.remove(name); }
+    pub safe modifier func setVersion(version: int): void { self.version = version; }
+    pub safe modifier func setLinks(links: dict[string, int]): void { self.links = links; }
+    pub safe modifier func setLocators(locators: list[string]?): void { self.locators = locators; }
+    pub safe modifier func setKind(role: int, isGateway: bool): void {
+        self.role = role;
+        self.isGateway = isGateway;
+    }
+}
+
+pub class NodeLink {
+    pub let face: int;
+    pub let name: string;
+    pub let role: int;
+    # By the other side's number: the node, and this side's number for it.
+    pub let names: dict[int, ZenohId];
+    pub let numbers: dict[int, int];
+    pub func constructor(face: int, name: string, role: int) {
+        self.face = face;
+        self.name = name;
+        self.role = role;
+        self.names = {};
+        self.numbers = {};
+    }
+}
+
+## A state whose numbers were replaced by what they stand for.
+pub class Heard {
+    pub let id: ZenohId;
+    pub let name: string;
+    pub let role: int;
+    pub let version: int;
+    pub let locators: list[string]?;
+    pub let links: dict[string, int];
+    pub let ids: list[ZenohId];
+    pub let isGateway: bool;
+    pub func constructor(id: ZenohId, s: LinkState, links: dict[string, int], ids: list[ZenohId]) {
+        self.id = id;
+        self.name = id.text();
+        self.role = if (s.role < 0) { ROUTER } else { s.role };
+        self.version = s.version;
+        self.locators = s.locators;
+        self.links = links;
+        self.ids = ids;
+        self.isGateway = s.isGateway;
+    }
+}
+
+## States for the node at a face.
+pub class StatesOut {
+    pub let face: int;
+    pub let states: list[LinkState];
+    pub func constructor(face: int, states: list[LinkState]) {
+        self.face = face;
+        self.states = states;
+    }
+}
+
+pub class Nodes {
+    let _all: list[Node?];
+    let _numbers: dict[string, int];
+    let _free: list[int];
+    pub let links: dict[int, NodeLink];
+    var _output: list[StatesOut];
+    ## This node, with number 0.
+    pub let own: Node;
+
+    pub safe func constructor(id: ZenohId, role: int, isGateway: bool) {
+        let own = Node(0, id, role, 1);
+        own.setKind(role, isGateway);
+        self.own = own;
+        self._all = [Some(own)];
+        self._numbers = {};
+        self._numbers.set(own.name, 0);
+        self._free = [];
+        self.links = {};
+        self._output = [];
+    }
+    pub func numbered(n: int): Node? {
+        if (n < 0 or n >= self._all.length()) { return None; }
+        return self._all[n];
+    }
+    pub func find(name: string): Node? {
+        match self._numbers.get(name) {
+            Some(n) => { return self._all[n]; }
+            None => { return None; }
+        }
+    }
+    pub func all(): list[Node] {
+        var out: list[Node] = [];
+        for (x in self._all) { match x { Some(n) => { out.push(n); }, None => {} } }
+        return out;
+    }
+    ## One more than the highest number.
+    pub func range(): int { return self._all.length(); }
+
+    pub safe modifier func add(id: ZenohId, role: int, version: int): Node {
+        var number = self._all.length();
+        if (self._free.length() > 0) { number = self._free.pop(); } else { self._all.push(None); }
+        let n = Node(number, id, role, version);
+        self._all[number] = Some(n);
+        self._numbers.set(n.name, number);
+        for (l in self.links.values()) {
+            for (theirs in l.names.keys()) {
+                if (l.names.get(theirs).unwrap().equals(id)) { l.numbers.set(theirs, number); }
+            }
+        }
+        return n;
+    }
+    pub safe modifier func remove(name: string): void {
+        match self._numbers.remove(name) {
+            Some(n) => {
+                self._all[n] = None;
+                self._free.push(n);
+                for (l in self.links.values()) {
+                    for (theirs in l.numbers.keys()) {
+                        if (l.numbers.get(theirs).unwrap() == n) { let old = l.numbers.remove(theirs); }
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    pub func isLinked(name: string): bool {
+        for (l in self.links.values()) { if (l.name == name) { return true; } }
+        return false;
+    }
+    ## The face at which the node is, -1 if it is not connected to this one.
+    pub func faceOf(name: string): int {
+        for (l in self.links.values()) { if (l.name == name) { return l.face; } }
+        return 0 - 1;
+    }
+
+    ## What the states that came from a face say. Those that say nothing that can be understood are left out.
+    pub safe modifier func heard(face: int, states: list[LinkState]): list[Heard] {
+        var out: list[Heard] = [];
+        let found = self.links.get(face);
+        if (found == None) { return out; }
+        let link: NodeLink = found!;
+        # (first all numbers that are explained: links to them may stand before)
+        for (s in states) {
+            match s.id {
+                Some(id) => {
+                    link.names.set(s.number, id);
+                    match self.find(id.text()) {
+                        Some(n) => { link.numbers.set(s.number, n.number); }
+                        None => { let old = link.numbers.remove(s.number); }
+                    }
+                }
+                None => {}
+            }
+        }
+        for (s in states) {
+            match link.names.get(s.number) {
+                Some(id) => {
+                    var to: dict[string, int] = {};
+                    var ids: list[ZenohId] = [];
+                    for (i in 0..s.links.length()) {
+                        match link.names.get(s.links[i]) {
+                            Some(other) => {
+                                to.set(other.text(), if (s.weights.length() > i) { s.weights[i] } else { 0 });
+                                ids.push(other);
+                            }
+                            None => {}
+                        }
+                    }
+                    out.push(Heard(id, s, to, ids));
+                }
+                None => {}
+            }
+        }
+        return out;
+    }
+
+    pub func state(n: Node, withId: bool, withLinks: bool, withLocators: bool): LinkState {
+        var links: list[int] = [];
+        var weights: list[int] = [];
+        if (withLinks) {
+            var any = false;
+            for (name in n.links.keys()) {
+                match self._numbers.get(name) {
+                    Some(to) => {
+                        let w: int = n.links.get(name).unwrap();
+                        links.push(to);
+                        weights.push(w);
+                        if (w != 0) { any = true; }
+                    }
+                    None => {}
+                }
+            }
+            if (not any) { weights = []; }
+        }
+        return LinkState(n.number, n.version, if (withId) { Some(n.id) } else { None }, n.role,
+            if (withLocators) { n.locators } else { None }, links, weights, n.isGateway);
+    }
+    pub safe modifier func send(face: int, states: list[LinkState]): void {
+        if (states.length() > 0) { self._output.push(StatesOut(face, states)); }
+    }
+    pub safe modifier func takeOutput(): list[StatesOut] {
+        let out = self._output;
+        self._output = [];
+        return out;
+    }
+}

@@ -1,0 +1,172 @@
+@mode(host.native)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+# Ports: zenoh/src/net/runtime/orchestrator.rs (partial)
+
+# UDP over IPv4, as much as scouting needs: Loup's libraries have only TCP. For Linux on x86_64. Each system call that takes
+# memory is given a few bytes of the stack.
+
+from io.buffer import (Buffer, BufferView);
+from net.addressing import (SocketAddr);
+from net.tcp import (Stream);
+
+const SOL_SOCKET: int = 1;
+const SO_REUSEADDR: int = 2;
+const IP_MULTICAST_IF: int = 32;
+const IP_ADD_MEMBERSHIP: int = 35;
+
+# A socket for datagrams that does not wait; below 0 if there is none.
+@unsafe("a system call that takes no memory")
+func newSocket(): int {
+    var fd: int = 0;
+    asm {
+        "syscall"
+        out: fd = "=a"
+        in: "a" = 41, "D" = 2, "S" = 0x80802, "d" = 0
+        clobbers: ["rcx", "r11", "memory", "cc"]
+    }
+    return fd;
+}
+# setsockopt with `size` (at most 8) bytes of `value`.
+@unsafe("a system call that only reads this function's own stack")
+func setOption(fd: int, level: int, name: int, value: int, size: int): int {
+    var result: int = 0;
+    asm {
+        "sub rsp, 144"
+        "mov qword ptr [rsp], r9"
+        "mov r10, rsp"
+        "syscall"
+        "add rsp, 144"
+        out: result = "=a"
+        in: "a" = 54, "D" = fd, "S" = level, "d" = name, "r8" = size, "r9" = value
+        clobbers: ["rcx", "r10", "r11", "memory", "cc"]
+    }
+    return result;
+}
+# bind (49) or connect (42) with an address as `packed` has it.
+@unsafe("a system call that only reads this function's own stack")
+func withAddress(call: int, fd: int, address: int): int {
+    var result: int = 0;
+    asm {
+        "sub rsp, 144"
+        "mov qword ptr [rsp], r9"
+        "mov qword ptr [rsp + 8], 0"
+        "mov rsi, rsp"
+        "syscall"
+        "add rsp, 144"
+        out: result = "=a"
+        in: "a" = call, "D" = fd, "d" = 16, "r9" = address
+        clobbers: ["rcx", "rsi", "r11", "memory", "cc"]
+    }
+    return result;
+}
+# sendto with at most 24 bytes, 8 in each number.
+@unsafe("a system call that only reads this function's own stack")
+func sendSmall(fd: int, a: int, b: int, c: int, size: int, address: int): int {
+    var result: int = 0;
+    asm {
+        "sub rsp, 176"
+        "mov qword ptr [rsp], rsi"
+        "mov qword ptr [rsp + 8], r8"
+        "mov qword ptr [rsp + 16], r9"
+        "mov qword ptr [rsp + 32], r10"
+        "mov qword ptr [rsp + 40], 0"
+        "mov rsi, rsp"
+        "xor r10d, r10d"
+        "lea r8, [rsp + 32]"
+        "mov r9d, 16"
+        "mov eax, 44"
+        "syscall"
+        "add rsp, 176"
+        out: result = "=a"
+        in: "D" = fd, "S" = a, "r8" = b, "r9" = c, "d" = size, "r10" = address
+        clobbers: ["rcx", "r11", "memory", "cc"]
+    }
+    return result;
+}
+# Who sent the datagram that is next, which stays there; 0 if there is none.
+@unsafe("a system call that only writes to this function's own stack")
+func nextSender(fd: int): int {
+    var sender: int = 0;
+    asm {
+        "sub rsp, 176"
+        "mov qword ptr [rsp + 32], 0"
+        "mov qword ptr [rsp + 48], 16"
+        "mov rsi, rsp"
+        "mov edx, 8"
+        "mov r10d, 0x42"
+        "lea r8, [rsp + 32]"
+        "lea r9, [rsp + 48]"
+        "mov eax, 45"
+        "syscall"
+        "mov rax, qword ptr [rsp + 32]"
+        "add rsp, 176"
+        out: sender = "=a"
+        in: "D" = fd
+        clobbers: ["rcx", "rdx", "rsi", "r8", "r9", "r10", "r11", "memory", "cc"]
+    }
+    return sender;
+}
+
+# The four bytes of an address, as the kernel wants them.
+func bytesOf(a: SocketAddr): int {
+    let o = a.ip.octets();
+    return o[0] | (o[1] << 8) | (o[2] << 16) | (o[3] << 24);
+}
+func packed(a: SocketAddr): int { return 2 | ((a.port >> 8) << 16) | ((a.port & 255) << 24) | (bytesOf(a) << 32); }
+
+func opened(): int {
+    let fd = newSocket();
+    if (fd < 0) { throw IoError("no socket for datagrams: error " + (0 - fd).to_string()); }
+    return fd;
+}
+
+pub class Datagrams {
+    let _fd: int;
+    # (it closes the socket, and reads: a read of a socket for datagrams gives one of them)
+    let _stream: Stream;
+    pub func constructor(fd: int) {
+        self._fd = fd;
+        self._stream = Stream(fd);
+    }
+    ## Hears what is sent to a group, on the interfaces with these addresses.
+    pub static func ofGroup(group: SocketAddr, interfaces: list[SocketAddr]): Datagrams {
+        let d = Datagrams(opened());
+        let reuse = setOption(d._fd, SOL_SOCKET, SO_REUSEADDR, 1, 4);
+        let r = withAddress(49, d._fd, packed(group));
+        if (r < 0) { throw IoError("cannot listen to " + group.toString() + ": error " + (0 - r).to_string()); }
+        for (i in interfaces) { let joined = setOption(d._fd, 0, IP_ADD_MEMBERSHIP, bytesOf(group) | (bytesOf(i) << 32), 8); }
+        return d;
+    }
+    ## Sends to a group by the interface with this address, and hears the answers.
+    pub static func by(interface_: SocketAddr): Datagrams {
+        let d = Datagrams(opened());
+        let r = withAddress(49, d._fd, packed(interface_));
+        let s = setOption(d._fd, 0, IP_MULTICAST_IF, bytesOf(interface_), 4);
+        if (r < 0 or s < 0) { throw IoError("cannot send from " + interface_.toString()); }
+        return d;
+    }
+    ## Send at most 24 bytes. If that fails nobody hears them, as it can be with any datagram.
+    pub func send(data: BufferView, to: SocketAddr): void {
+        var w: list[int] = [0, 0, 0];
+        for (i in 0..data.length()) { w[i >> 3] = w[i >> 3] | (data.byteAt(i) << ((i & 7) * 8)); }
+        let sent = sendSmall(self._fd, w[0], w[1], w[2], data.length(), packed(to));
+    }
+    ## Put the next datagram into `into`, if there is one: who sent it, for `answer`; 0 for none.
+    pub async func receive(into: Buffer): Task[int] {
+        let sender = nextSender(self._fd);
+        if (sender == 0) { return 0; }
+        into.clear();
+        let n = await self._stream.read(into);
+        return sender;
+    }
+    ## Send a datagram to who sent another one.
+    pub static async func answer(sender: int, data: BufferView): Task[void] {
+        let d = Datagrams(opened());
+        if (withAddress(42, d._fd, sender) >= 0) {
+            try { let n = await d._stream.write(data); } catch (IoError as e) {}
+        }
+        d.close();
+    }
+    pub func close(): void { try { self._stream.close(); } catch (Exception as e) {} }
+}

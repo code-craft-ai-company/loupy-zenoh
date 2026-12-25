@@ -33,17 +33,23 @@ pub class LinkConfig {
     pub let batch: int;
     ## The largest message that is put together from fragments.
     pub let maxMessage: int;
-    pub func constructor(id: ZenohId, role: int, lease: int = 10000, batch: int = DEFAULT_BATCH, maxMessage: int = 1073741824) {
+    ## On the side that opens the connection: when it is known who the other side is, wait for `proceed`.
+    pub let asks: bool;
+    pub func constructor(id: ZenohId, role: int, lease: int = 10000, batch: int = DEFAULT_BATCH, maxMessage: int = 1073741824,
+            asks: bool = false) {
         if (batch < 128 or batch > DEFAULT_BATCH) { throw ZenohError(E_ZENOH_CONNECT, "a batch has 128 to 65535 bytes"); }
         self.id = id;
         self.role = role;
         self.lease = lease;
         self.batch = batch;
         self.maxMessage = maxMessage;
+        self.asks = asks;
     }
 }
 
 pub enum LinkEvent {
+    ## The other side has said who it is: go on with `proceed`, or `close`. Only with `asks`.
+    Met(ZenohId, int),
     ## The handshake is done: the other node's id, and its role.
     Up(ZenohId, int),
     Message(NetworkMessage),
@@ -319,7 +325,7 @@ pub class Link {
                     let isNew = channel.accepts(f.number, self._mask);
                     while (r.remaining() > 0 and isNetworkHeader(r.peek())) {
                         let m = readNetwork(edits: r);
-                        if (isNew) { self._messageIn(m); }
+                        if (isNew) { self._events.push(LinkEvent.Message(m)); }
                     }
                 }
                 TransportMessage.Part(p) => {
@@ -329,7 +335,7 @@ pub class Link {
                             Some(whole) => {
                                 let w = WireReader(whole);
                                 let m = readNetwork(edits: w);
-                                self._messageIn(m);
+                                self._events.push(LinkEvent.Message(m));
                             }
                             None => {}
                         }
@@ -339,12 +345,6 @@ pub class Link {
                 }
                 TransportMessage.Admin => {}
             }
-        }
-    }
-    safe modifier func _messageIn(m: NetworkMessage): void {
-        match m {
-            NetworkMessage.Admin => {}
-            _ => { self._events.push(LinkEvent.Message(m)); }
         }
     }
     func _channel(priority: int, reliable: bool): Incoming {
@@ -385,8 +385,8 @@ pub class Link {
         self._patch = if (theirPatch >= 1) { 1 } else { 0 };
         self._state = WAITS_OPEN;
         if (self._opens) {
-            let o = Open(false, self._config.lease, firstNumberOf(self._config.id, i.id, self._mask), i.cookie, []);
-            self._putFirst(TransportMessage.Opening(o));
+            self._cookie = i.cookie;
+            if (self._config.asks) { self._events.push(LinkEvent.Met(i.id, i.role)); } else { self.proceed(); }
             return;
         }
         # (upstream's cookie holds what the other side said, so as not to keep it; here the link is kept, and it only has to
@@ -412,6 +412,12 @@ pub class Link {
         self._incoming = incoming;
         self._state = if (self._opens) { IS_UP } else { WAITS_ACCEPT };
         self._events.push(LinkEvent.Up(peer, self._peerRole));
+    }
+    ## After `Met`: ask the other side to let this one in.
+    pub safe modifier func proceed(): void {
+        if (self._state != WAITS_OPEN or not self._opens) { return; }
+        let first = firstNumberOf(self._config.id, self._peer!, self._mask);
+        self._putFirst(TransportMessage.Opening(Open(false, self._config.lease, first, self._cookie, [])));
     }
     ## After `Up`, on the side that did not open the connection: let the other side in. Or `close` the link: the other side,
     ## which was told nothing yet, then knows that it was refused.

@@ -1,0 +1,343 @@
+@mode(host.scripted)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+
+# Several routers and peers that are connected to each other, without a network: what reaches whom, and how often.
+
+from io.buffer import (BufferView);
+from debug.assert import (expect, expectEq);
+from zenoh.protocol.body import (DataBody, QueryBody, ReplyBody);
+from zenoh.protocol.core import (CLIENT, Encoding, PEER, ROUTER, ZenohId, fullExpr);
+from zenoh.protocol.network import (DECLARE_FINAL, DECLARE_QUERYABLE, DECLARE_SUBSCRIBER, DECLARE_TOKEN, Declare, Interest, MODE_CURRENT,
+    MODE_CURRENT_FUTURE, MODE_FINAL, NetworkMessage, Push, Request, Response, ResponseFinal, TARGET_ALL, TARGET_BEST_MATCHING,
+    UNDECLARE_SUBSCRIBER, UNDECLARE_TOKEN, WANTS_SUBSCRIBERS, WANTS_TOKENS, readNetwork, writeNetwork);
+from zenoh.protocol.wire import (WireReader, WireWriter);
+from zenoh.router.clock import (ntpTime);
+from zenoh.router.tables import (Tables);
+
+class End {
+    pub let node: string;
+    pub let face: int;
+    pub func constructor(node: string, face: int) {
+        self.node = node;
+        self.face = face;
+    }
+}
+safe func again(m: NetworkMessage): NetworkMessage {
+    var w = WireWriter(64);
+    writeNetwork(edits: w, m);
+    var r = WireReader(w.view());
+    return readNetwork(edits: r);
+}
+
+class World {
+    let _nodes: dict[string, Tables];
+    # From "node face" to the other end. Clients have none: what comes to them is noted.
+    let _ends: dict[string, End];
+    let _clients: dict[string, string];
+    var _seen: list[string];
+    var _now: int;
+    func constructor() {
+        self._nodes = {};
+        self._ends = {};
+        self._clients = {};
+        self._seen = [];
+        self._now = 0;
+    }
+    safe modifier func node(name: string, role: int): void {
+        let t = Tables(ZenohId.parse(name), role);
+        t.setTime(0, ntpTime(1700000000000000000));
+        self._nodes.set(name, t);
+    }
+    func at(name: string): Tables { return self._nodes.get(name).unwrap(); }
+    safe modifier func join(a: string, b: string): void {
+        let x = self.at(a);
+        let y = self.at(b);
+        let f = x.addFace(y.id, y.role);
+        let g = y.addFace(x.id, x.role);
+        self._ends.set(a + " " + f.to_string(), End(b, g));
+        self._ends.set(b + " " + g.to_string(), End(a, f));
+        self.settle();
+    }
+    safe modifier func part(a: string, b: string): void {
+        for (k in self._ends.keys()) {
+            let e: End = self._ends.get(k).unwrap_or(End("", 0));
+            if (e.node == b and k.startsWith(a + " ")) {
+                let back: End = self._ends.remove(e.node + " " + e.face.to_string()).unwrap();
+                let old = self._ends.remove(k);
+                let x = self.at(a);
+                x.removeFace(back.face);
+                let y = self.at(b);
+                y.removeFace(e.face);
+            }
+        }
+        self.settle();
+    }
+    safe modifier func client(name: string, node: string): int {
+        let t = self.at(node);
+        let f = t.addFace(ZenohId.parse(name), CLIENT);
+        self._clients.set(node + " " + f.to_string(), name);
+        return f;
+    }
+    safe modifier func from(node: string, face: int, m: NetworkMessage): void {
+        let t = self.at(node);
+        t.messageIn(face, m);
+        self.settle();
+    }
+    safe modifier func settle(): void {
+        self.carry();
+        self._now = self._now + 50;
+        for (t in self._nodes.values()) {
+            t.setTime(self._now, ntpTime(1700000000000000000));
+            t.tick();
+        }
+        self.carry();
+    }
+    safe modifier func carry(): void {
+        var steps = 0;
+        var more = true;
+        while (more) {
+            more = false;
+            for (name in self._nodes.keys()) {
+                let t = self.at(name);
+                for (o in t.takeOutput()) {
+                    steps = steps + 1;
+                    expect(steps < 5000, "messages without end");
+                    more = true;
+                    let here = name + " " + o.face.to_string();
+                    let m = again(o.message);
+                    match self._ends.get(here) {
+                        Some(e) => {
+                            let other = self.at(e.node);
+                            other.messageIn(e.face, m);
+                        }
+                        None => { match self._clients.get(here) { Some(c) => { self._seen.push(c + " " + told(m)); }, None => {} } }
+                    }
+                }
+            }
+        }
+    }
+    safe modifier func seen(): string {
+        let l = self._seen;
+        self._seen = [];
+        l.sort(func(a: string, b: string): int { return if (a < b) { -1 } else if (a == b) { 0 } else { 1 }; });
+        return l.join(", ");
+    }
+}
+func told(m: NetworkMessage): string {
+    match m {
+        NetworkMessage.Data(p) => { return "put " + p.key.suffix; }
+        NetworkMessage.Query(q) => { return "ask " + q.key.suffix + " #" + q.id.to_string(); }
+        NetworkMessage.Answer(a) => { return "answer " + a.key.suffix; }
+        NetworkMessage.AnswersEnd(e) => { return "end"; }
+        NetworkMessage.Declaration(d) => {
+            return (if (d.kind == DECLARE_FINAL) { "all" } else if ((d.kind & 1) == 0) { "has " + d.key!.suffix } else { "has not" })
+                + (if (d.interest >= 0) { " for " + d.interest.to_string() } else { "" });
+        }
+        _ => { return "?"; }
+    }
+}
+func declare(kind: int, id: int, key: string, complete: bool = false): NetworkMessage {
+    return NetworkMessage.Declaration(Declare(-1, kind, id, if (key == "") { None } else { Some(fullExpr(key)) }, complete));
+}
+func put(key: string): NetworkMessage { return NetworkMessage.Data(Push(fullExpr(key), 5, DataBody(false, None, Encoding(0), BufferView.of(b"x"), None, None))); }
+func wish(id: int, mode: int, wants: int, key: string): NetworkMessage {
+    return NetworkMessage.Wish(Interest(id, mode, wants, if (key == "") { None } else { Some(fullExpr(key)) }));
+}
+func ask(id: int, key: string, target: int): NetworkMessage {
+    return NetworkMessage.Query(Request(id, fullExpr(key), 5, target, 0, 0, QueryBody(0, "", None, None, None)));
+}
+func answer(id: int, key: string): NetworkMessage {
+    let d = DataBody(false, None, Encoding(0), BufferView.of(b"v"), None, None);
+    return NetworkMessage.Answer(Response(id, fullExpr(key), 5, None, 0, ReplyBody.Sample(0, [], d)));
+}
+func end(id: int): NetworkMessage { return NetworkMessage.AnswersEnd(ResponseFinal(id, 5)); }
+
+# Four routers, 1 to 4, in a ring with a chord, each with a client: a1 to a4, at face `at[..]`.
+safe func ring(edits at: list[int]): World {
+    let w = World();
+    for (n in ["1", "2", "3", "4"]) { w.node(n, ROUTER); }
+    w.join("1", "2");
+    w.join("2", "3");
+    w.join("3", "4");
+    w.join("4", "1");
+    w.join("1", "3");
+    for (n in ["1", "2", "3", "4"]) { at.push(w.client("a" + n, n)); }
+    return w;
+}
+
+safe func test_samples_among_routers() {
+    var at: list[int] = [0];
+    let w = ring(edits: at);
+    w.from("2", at[2], declare(DECLARE_SUBSCRIBER, 1, "k/*"));
+    w.from("4", at[4], declare(DECLARE_SUBSCRIBER, 1, "k/x"));
+    for (i in 1..5) {
+        w.from(i.to_string(), at[i], put("k/x"));
+        expectEq(w.seen(), if (i == 2) { "a4 put k/x" } else if (i == 4) { "a2 put k/x" } else { "a2 put k/x, a4 put k/x" }, "once each, from " + i.to_string());
+    }
+    w.from("1", at[1], put("k/y"));
+    expectEq(w.seen(), "a2 put k/y", "to one");
+    # connections go
+    w.part("1", "3");
+    w.part("1", "2");
+    w.from("1", at[1], put("k/x"));
+    expectEq(w.seen(), "a2 put k/x, a4 put k/x", "around");
+    w.part("3", "4");
+    w.from("1", at[1], put("k/x"));
+    expectEq(w.seen(), "a4 put k/x", "2 and 3 are apart");
+    w.from("2", at[2], declare(UNDECLARE_SUBSCRIBER, 1, ""));
+    w.from("2", at[2], declare(DECLARE_SUBSCRIBER, 2, "late/**"));
+    w.join("2", "1");
+    w.from("4", at[4], put("late/x"));
+    w.from("4", at[4], put("k/z"));
+    expectEq(w.seen(), "a2 put late/x", "together again, with what has changed");
+}
+
+safe func test_who_is_told_about_subscribers_far_away() {
+    var at: list[int] = [0];
+    let w = ring(edits: at);
+    w.from("1", at[1], wish(7, MODE_CURRENT_FUTURE, WANTS_SUBSCRIBERS, "k/**"));
+    expectEq(w.seen(), "a1 all for 7", "none");
+    w.from("3", at[3], declare(DECLARE_SUBSCRIBER, 1, "k/a"));
+    expectEq(w.seen(), "a1 has k/a", "one");
+    w.from("2", at[2], declare(DECLARE_SUBSCRIBER, 1, "k/a"));
+    w.from("3", at[3], declare(UNDECLARE_SUBSCRIBER, 1, ""));
+    expectEq(w.seen(), "", "still one");
+    w.part("2", "1");
+    expectEq(w.seen(), "", "by another way");
+    w.part("2", "3");
+    expectEq(w.seen(), "a1 has not", "gone with its router");
+}
+
+safe func test_queries_among_routers() {
+    var at: list[int] = [0];
+    let w = ring(edits: at);
+    w.from("3", at[3], declare(DECLARE_QUERYABLE, 1, "q/**", true));
+    w.from("4", at[4], declare(DECLARE_QUERYABLE, 1, "q/a"));
+    w.from("2", at[2], ask(5, "q/a", TARGET_ALL));
+    expectEq(w.seen(), "a3 ask q/a #1, a4 ask q/a #1", "both");
+    w.from("3", at[3], answer(1, "q/a"));
+    w.from("3", at[3], end(1));
+    expectEq(w.seen(), "a2 answer q/a", "one is done");
+    w.from("4", at[4], end(1));
+    expectEq(w.seen(), "a2 end", "both are");
+    w.from("2", at[2], ask(6, "q/*", TARGET_BEST_MATCHING));
+    expectEq(w.seen(), "a3 ask q/* #2", "the complete one");
+    w.part("3", "4");
+    w.part("3", "2");
+    w.part("3", "1");
+    expectEq(w.seen(), "a2 end", "it is gone");
+}
+
+safe func test_tokens_among_routers() {
+    var at: list[int] = [0];
+    let w = ring(edits: at);
+    w.from("2", at[2], declare(DECLARE_TOKEN, 1, "t/2"));
+    w.from("4", at[4], wish(3, MODE_CURRENT, WANTS_TOKENS, "t/*"));
+    expectEq(w.seen(), "a4 all for 3, a4 has t/2 for 3", "there it is");
+    w.from("4", at[4], wish(4, MODE_CURRENT_FUTURE, WANTS_TOKENS, "t/*"));
+    w.from("2", at[2], declare(UNDECLARE_TOKEN, 1, ""));
+    expectEq(w.seen(), "a4 all for 4, a4 has not, a4 has t/2 for 4", "and there it goes");
+}
+
+safe func test_peers() {
+    let w = World();
+    for (n in ["1", "2", "3"]) { w.node(n, PEER); }
+    var at: list[int] = [0];
+    for (n in ["1", "2", "3"]) { at.push(w.client("a" + n, n)); }
+    w.from("1", at[1], declare(DECLARE_SUBSCRIBER, 1, "k/*"));
+    w.join("1", "2");
+    w.join("2", "3");
+    w.from("2", at[2], put("k/a"));
+    expectEq(w.seen(), "a1 put k/a", "to the other one");
+    w.from("3", at[3], put("k/a"));
+    expectEq(w.seen(), "", "peers pass nothing on");
+    w.join("1", "3");
+    w.from("3", at[3], put("k/a"));
+    w.from("1", at[1], put("k/a"));
+    expectEq(w.seen(), "a1 put k/a", "now they are connected");
+    # a client at a peer hears of what other peers have
+    w.from("2", at[2], wish(4, MODE_CURRENT_FUTURE, WANTS_SUBSCRIBERS, "k/a"));
+    expectEq(w.seen(), "a2 all for 4, a2 has k/* for 4", "told");
+    w.from("1", at[1], declare(UNDECLARE_SUBSCRIBER, 1, ""));
+    expectEq(w.seen(), "a2 has not", "and no more");
+    w.from("3", at[3], declare(DECLARE_QUERYABLE, 1, "q", true));
+    w.from("1", at[1], ask(1, "q", TARGET_BEST_MATCHING));
+    w.from("3", at[3], answer(1, "q"));
+    w.part("1", "3");
+    expectEq(w.seen(), "a1 answer q, a1 end, a3 ask q #1", "asked, and the connection lost");
+}
+
+safe func test_a_peer_with_a_router() {
+    let w = World();
+    w.node("1", ROUTER);
+    w.node("2", ROUTER);
+    w.node("3", PEER);
+    w.node("4", PEER);
+    w.join("1", "2");
+    let one = w.client("c1", "1");
+    let two = w.client("c2", "2");
+    let three = w.client("c3", "3");
+    let four = w.client("c4", "4");
+    w.from("3", three, declare(DECLARE_SUBSCRIBER, 1, "k/*"));
+    w.from("3", three, wish(9, MODE_CURRENT_FUTURE, WANTS_SUBSCRIBERS | WANTS_TOKENS, "k/*"));
+    expectEq(w.seen(), "c3 all for 9", "alone");
+    w.join("3", "2");
+    w.join("4", "2");
+    w.from("1", one, put("k/a"));
+    w.from("2", two, put("k/b"));
+    expectEq(w.seen(), "c3 put k/a, c3 put k/b", "to the peer");
+    w.from("4", four, put("k/c"));
+    expectEq(w.seen(), "", "a router does not carry between peers: they find each other");
+    let found = w.at("4").takeFound();
+    expectEq(found.length(), 0, "(3 told nobody where it is)");
+    w.from("1", one, declare(DECLARE_SUBSCRIBER, 1, "k/a"));
+    w.from("2", two, declare(DECLARE_TOKEN, 1, "k/t"));
+    expectEq(w.seen(), "c3 has k/a, c3 has k/t", "the client's wish was passed on");
+    w.from("3", three, put("k/a"));
+    w.from("4", four, put("k/a"));
+    expectEq(w.seen(), "c1 put k/a, c1 put k/a", "from the peers");
+    # what there is now
+    w.from("4", four, wish(5, MODE_CURRENT, WANTS_TOKENS, "k/**"));
+    expectEq(w.seen(), "c4 all for 5, c4 has k/t for 5", "a question");
+    w.from("3", three, wish(9, MODE_FINAL, 0, ""));
+    w.from("2", two, declare(UNDECLARE_TOKEN, 1, ""));
+    expectEq(w.seen(), "", "nobody wants to know");
+    w.from("2", two, declare(DECLARE_QUERYABLE, 1, "q"));
+    w.from("3", three, ask(1, "q", TARGET_BEST_MATCHING));
+    w.from("2", two, answer(1, "q"));
+    w.from("2", two, end(1));
+    expectEq(w.seen(), "c2 ask q #1, c3 answer q, c3 end", "asked by way of the router");
+}
+
+safe func test_a_peer_with_two_routers() {
+    let w = World();
+    for (n in ["1", "2", "3"]) { w.node(n, ROUTER); }
+    w.node("9", PEER);
+    w.join("1", "2");
+    w.join("2", "3");
+    w.join("3", "1");
+    let p = w.client("cc", "9");
+    let one = w.client("c1", "1");
+    let two = w.client("c2", "2");
+    let three = w.client("c3", "3");
+    w.from("9", p, declare(DECLARE_SUBSCRIBER, 1, "k"));
+    w.from("9", p, declare(DECLARE_QUERYABLE, 1, "k"));
+    for (x in [["1", "1"], ["2", "2"], ["3", "3"]]) {
+        w.from(x[0], if (x[0] == "1") { one } else if (x[0] == "2") { two } else { three }, declare(DECLARE_SUBSCRIBER, 1, "s"));
+    }
+    w.join("9", "1");
+    w.join("9", "2");
+    for (n in ["1", "2", "3"]) {
+        w.from(n, if (n == "1") { one } else if (n == "2") { two } else { three }, put("k"));
+        expectEq(w.seen(), "cc put k", "once, from " + n);
+    }
+    w.from("9", p, put("s"));
+    # (Eclipse Zenoh's routers do the same: 1 has it from the peer, and from 2, which passes it on to all routers)
+    expectEq(w.seen(), "c1 put s, c1 put s, c2 put s, c3 put s", "to each, to one of them twice");
+    w.from("3", three, ask(1, "k", TARGET_ALL));
+    expectEq(w.seen(), "cc ask k #1", "asked once");
+    w.part("9", "2");
+    w.from("3", three, put("k"));
+    w.from("9", p, put("s"));
+    expectEq(w.seen(), "c1 put s, c2 put s, c3 end, c3 put s, cc put k", "with one router less; what 3 asked there is over");
+}

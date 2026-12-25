@@ -7,12 +7,14 @@
 # Ports: commons/zenoh-protocol/src/network/response.rs
 # Ports: commons/zenoh-protocol/src/network/interest.rs
 # Ports: commons/zenoh-protocol/src/network/declare.rs
+# Ports: commons/zenoh-protocol/src/network/oam.rs
 # Ports: commons/zenoh-codec/src/network/mod.rs (partial)
 # Ports: commons/zenoh-codec/src/network/push.rs
 # Ports: commons/zenoh-codec/src/network/request.rs
 # Ports: commons/zenoh-codec/src/network/response.rs
 # Ports: commons/zenoh-codec/src/network/interest.rs
 # Ports: commons/zenoh-codec/src/network/declare.rs
+# Ports: commons/zenoh-codec/src/network/oam.rs
 
 # The messages that go from node to node: data, queries and their answers, declarations, interests.
 
@@ -23,7 +25,7 @@ from zenoh.protocol.body import (DataBody, QueryBody, ReplyBody, readData, readQ
     writeReply);
 from zenoh.protocol.core import (QOS_BLOCK, QOS_DEFAULT, PRIORITY_CONTROL, WireExpr, ZenohId, exprFlags, readExpr,
     writeExpr, writeIdWith);
-from zenoh.protocol.wire import (EXT_M, WireExt, WireReader, WireWriter, extWith, moreFlag, unknownExts, z64Ext, zbufExt);
+from zenoh.protocol.wire import (EXT_M, NOTHING, WireExt, WireReader, WireWriter, extWith, moreFlag, unknownExts, z64Ext, zbufExt);
 
 const INTEREST: int = 0x19;
 const RESPONSE_FINAL: int = 0x1a;
@@ -60,14 +62,27 @@ func numberIn(exts: list[WireExt], id: int, otherwise: int): int {
     }
 }
 
+# Between routers, messages say on behalf of which router they travel, by the sender's number for it; 0 is the sender itself.
+func nodeExts(node: int): list[WireExt] {
+    if (node == 0) { return []; }
+    return [z64Ext(3 | EXT_M, node)];
+}
+func nodeIn(exts: list[WireExt]): int {
+    let n = numberIn(exts, NODE, 0);
+    if (n < 0 or n > 0xFFFF) { throw ZenohError(E_ZENOH_PROTOCOL, "a node's number is out of range"); }
+    return n;
+}
+
 pub class Push {
     pub let key: WireExpr;
     pub let qos: int;
     pub let body: DataBody;
-    pub func constructor(key: WireExpr, qos: int, body: DataBody) {
+    pub let node: int;
+    pub func constructor(key: WireExpr, qos: int, body: DataBody, node: int = 0) {
         self.key = key;
         self.qos = qos;
         self.body = body;
+        self.node = node;
     }
 }
 
@@ -85,7 +100,8 @@ pub class Request {
     ## Milliseconds, 0 if not said.
     pub let timeout: int;
     pub let body: QueryBody;
-    pub func constructor(id: int, key: WireExpr, qos: int, target: int, budget: int, timeout: int, body: QueryBody) {
+    pub let node: int;
+    pub func constructor(id: int, key: WireExpr, qos: int, target: int, budget: int, timeout: int, body: QueryBody, node: int = 0) {
         self.id = id;
         self.key = key;
         self.qos = qos;
@@ -93,6 +109,7 @@ pub class Request {
         self.budget = budget;
         self.timeout = timeout;
         self.body = body;
+        self.node = node;
     }
 }
 
@@ -178,13 +195,29 @@ pub class Declare {
     ## Of a queryable: whether it has all there is of its key expression, and how far away it is.
     pub let complete: bool;
     pub let distance: int;
-    pub func constructor(interest: int, kind: int, id: int, key: WireExpr?, complete: bool = false, distance: int = 0) {
+    pub let node: int;
+    pub func constructor(interest: int, kind: int, id: int, key: WireExpr?, complete: bool = false, distance: int = 0,
+            node: int = 0) {
         self.interest = interest;
         self.kind = kind;
         self.id = id;
         self.key = key;
         self.complete = complete;
         self.distance = distance;
+        self.node = node;
+    }
+}
+
+## For administration: `ADMIN_LINK_STATE` has a list of link states (protocol/linkstate.loup). Others are only skipped.
+pub const ADMIN_LINK_STATE: int = 1;
+pub class Admin {
+    pub let id: int;
+    pub let qos: int;
+    pub let data: BufferView;
+    pub func constructor(id: int, qos: int, data: BufferView) {
+        self.id = id;
+        self.qos = qos;
+        self.data = data;
     }
 }
 
@@ -195,8 +228,7 @@ pub enum NetworkMessage {
     AnswersEnd(ResponseFinal),
     Wish(Interest),
     Declaration(Declare),
-    ## One for administration, which is only skipped.
-    Admin
+    Administration(Admin)
 }
 
 pub func qosOfMessage(m: NetworkMessage): int {
@@ -207,14 +239,16 @@ pub func qosOfMessage(m: NetworkMessage): int {
         NetworkMessage.AnswersEnd(e) => { return e.qos; }
         NetworkMessage.Wish(i) => { return QOS_DECLARE; }
         NetworkMessage.Declaration(d) => { return QOS_DECLARE; }
-        NetworkMessage.Admin => { return QOS_DEFAULT; }
+        NetworkMessage.Administration(a) => { return a.qos; }
     }
 }
 
 safe func writeDeclare(edits w: WireWriter, d: Declare): void {
     w.u8(DECLARE | 128 | (if (d.interest >= 0) { 32 } else { 0 }));
     if (d.interest >= 0) { w.zint(d.interest); }
-    w.exts([z64Ext(1, QOS_DECLARE)]);
+    var own: list[WireExt] = [z64Ext(1, QOS_DECLARE)];
+    for (x in nodeExts(d.node)) { own.push(x); }
+    w.exts(own);
     if (d.kind == DECLARE_FINAL) {
         w.u8(DECLARE_FINAL);
         return;
@@ -254,12 +288,14 @@ safe func writeDeclare(edits w: WireWriter, d: Declare): void {
 safe func readDeclare(edits r: WireReader, header: int): Declare {
     var interest = 0 - 1;
     if ((header & 32) != 0) { interest = r.bounded(0xFFFFFFFF); }
-    let left = unknownExts(r.exts(header), [QOS, TIME, NODE], "a declaration");
+    let own = r.exts(header);
+    let left = unknownExts(own, [QOS, TIME, NODE], "a declaration");
+    let node = nodeIn(own);
     let h = r.u8();
     let kind = h & 31;
     if (kind == DECLARE_FINAL) {
         let none = unknownExts(r.exts(h), [], "a declaration");
-        return Declare(interest, kind, 0, None);
+        return Declare(interest, kind, 0, None, node=node);
     }
     if (kind > UNDECLARE_TOKEN) { throw ZenohError(E_ZENOH_PROTOCOL, "there is no declaration " + kind.to_string()); }
     let id = r.bounded(0xFFFFFFFF);
@@ -278,7 +314,7 @@ safe func readDeclare(edits r: WireReader, header: int): Declare {
             }
             None => {}
         }
-        return Declare(interest, kind, id, key);
+        return Declare(interest, kind, id, key, node=node);
     }
     # (what the sender declares a number for may begin with another number of the sender's)
     let key = readExpr(edits: r, if (kind == DECLARE_KEYEXPR) { h | 64 } else { h });
@@ -290,7 +326,7 @@ safe func readDeclare(edits r: WireReader, header: int): Declare {
     } else {
         let none = unknownExts(exts, [], "a declaration");
     }
-    return Declare(interest, kind, id, Some(key), (info & 1) != 0, (info >> 8) & 0xFFFF);
+    return Declare(interest, kind, id, Some(key), (info & 1) != 0, (info >> 8) & 0xFFFF, node);
 }
 func textIn(data: bytes): string {
     try {
@@ -303,7 +339,8 @@ func textIn(data: bytes): string {
 pub safe func writeNetwork(edits w: WireWriter, m: NetworkMessage): void {
     match m {
         NetworkMessage.Data(p) => {
-            let exts = qosExts(p.qos);
+            var exts = qosExts(p.qos);
+            for (x in nodeExts(p.node)) { exts.push(x); }
             w.u8(PUSH | exprFlags(p.key) | moreFlag(exts));
             writeExpr(edits: w, p.key);
             w.exts(exts);
@@ -311,6 +348,7 @@ pub safe func writeNetwork(edits w: WireWriter, m: NetworkMessage): void {
         }
         NetworkMessage.Query(q) => {
             var exts = qosExts(q.qos);
+            for (x in nodeExts(q.node)) { exts.push(x); }
             if (q.target != TARGET_BEST_MATCHING) { exts.push(z64Ext(4 | EXT_M, q.target)); }
             if (q.budget > 0) { exts.push(z64Ext(5, q.budget)); }
             if (q.timeout != 0) { exts.push(z64Ext(6, q.timeout)); }
@@ -358,7 +396,13 @@ pub safe func writeNetwork(edits w: WireWriter, m: NetworkMessage): void {
             w.exts([z64Ext(1, QOS_DECLARE)]);
         }
         NetworkMessage.Declaration(d) => { writeDeclare(edits: w, d); }
-        NetworkMessage.Admin => { throw ZenohError(E_ZENOH_PROTOCOL, "messages for administration are not sent"); }
+        NetworkMessage.Administration(a) => {
+            let exts = qosExts(a.qos);
+            w.u8(OAM | 64 | moreFlag(exts));
+            w.zint(a.id);
+            w.exts(exts);
+            w.sizedView(a.data);
+        }
     }
 }
 
@@ -370,7 +414,7 @@ pub safe func readNetwork(edits r: WireReader): NetworkMessage {
         let exts = r.exts(header);
         let left = unknownExts(exts, [QOS, TIME, NODE, TIME_STACK], "a push");
         let body = readData(edits: r);
-        let p = Push(key, numberIn(exts, QOS, QOS_DEFAULT) & 255, body);
+        let p = Push(key, numberIn(exts, QOS, QOS_DEFAULT) & 255, body, nodeIn(exts));
         return NetworkMessage.Data(p);
     }
     if (kind == REQUEST) {
@@ -382,7 +426,7 @@ pub safe func readNetwork(edits r: WireReader): NetworkMessage {
         if (target < 0 or target > TARGET_ALL_COMPLETE) { throw ZenohError(E_ZENOH_PROTOCOL, "a request to no known target"); }
         let body = readQuery(edits: r);
         let q = Request(id, key, numberIn(exts, QOS, QOS_DEFAULT) & 255, target, numberIn(exts, BUDGET, 0),
-            numberIn(exts, TIMEOUT, 0), body);
+            numberIn(exts, TIMEOUT, 0), body, nodeIn(exts));
         return NetworkMessage.Query(q);
     }
     if (kind == RESPONSE) {
@@ -433,11 +477,13 @@ pub safe func readNetwork(edits r: WireReader): NetworkMessage {
     if (kind == OAM) {
         # its number, its extensions, and a body as the header's two middle bits say
         let id = r.bounded(0xFFFF);
-        let left = unknownExts(r.exts(header), [QOS, TIME], "a message for administration");
+        let exts = r.exts(header);
+        let left = unknownExts(exts, [QOS, TIME], "a message for administration");
         let encoding = header & 96;
+        var data = NOTHING;
         if (encoding == 32) { let v = r.zint(); }
-        if (encoding == 64) { let v = r.sized(); }
-        return NetworkMessage.Admin;
+        if (encoding == 64) { data = r.sizedPart(); }
+        return NetworkMessage.Administration(Admin(id, numberIn(exts, QOS, QOS_DEFAULT) & 255, data));
     }
     throw ZenohError(E_ZENOH_PROTOCOL, "there is no message " + kind.to_string());
 }

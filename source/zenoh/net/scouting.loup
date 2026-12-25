@@ -1,0 +1,95 @@
+@mode(host.native)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+# Ports: zenoh/src/net/runtime/orchestrator.rs (partial)
+
+# Finding nodes on the local network: who looks for some asks a group of addresses, and they answer where they are reached.
+
+from core.time import (Duration, sleep);
+from io.buffer import (Buffer, BufferView);
+from net.addressing import (IpAddr, SocketAddr);
+from zenoh.net.connection import (nowMs);
+from zenoh.net.datagrams import (Datagrams);
+from zenoh.protocol.core import (PROTOCOL_VERSION, ZenohId);
+from zenoh.protocol.scouting import (Hello, Scout, ScoutingMessage, readScouting, writeScouting);
+from zenoh.protocol.wire import (WireReader, WireWriter);
+
+func addressesFor(interfaces: list[string]): list[SocketAddr] {
+    var out: list[SocketAddr] = [];
+    for (i in interfaces) { out.push(SocketAddr(IpAddr.parse(i), 0)); }
+    return out;
+}
+# None if it is no message that is known: others may use the same group.
+safe func scoutingIn(b: Buffer): ScoutingMessage? {
+    try {
+        var r = WireReader(b.filled());
+        return Some(readScouting(edits: r));
+    } catch (Exception as e) {
+        return None;
+    }
+}
+safe func scoutingOut(m: ScoutingMessage): BufferView {
+    var w = WireWriter(64);
+    writeScouting(edits: w, m);
+    return w.view();
+}
+
+## Answer those that look for nodes like this one, for ever. `interfaces` are this machine's addresses.
+pub async func answerScouts(group: SocketAddr, interfaces: list[string], own: Hello): Task[void] {
+    let d = Datagrams.ofGroup(group, addressesFor(interfaces));
+    let b = Buffer.allocate(65536);
+    while (true) {
+        await sleep(Duration.milliseconds(25));
+        var sender = await d.receive(b);
+        while (sender != 0) {
+            var asked = false;
+            safe {
+                match scoutingIn(b) {
+                    Some(m) => {
+                        match m {
+                            ScoutingMessage.Question(s) => {
+                                asked = (s.what & (1 << own.role)) != 0 and (match s.id { Some(id) => not id.equals(own.id), None => true });
+                            }
+                            _ => {}
+                        }
+                    }
+                    None => {}
+                }
+            }
+            if (asked) {
+                var data = b.filled();
+                safe { data = scoutingOut(ScoutingMessage.Reply(own)); }
+                await Datagrams.answer(sender, data);
+            }
+            sender = await d.receive(b);
+        }
+    }
+}
+
+## Look for nodes for ever: every second at first, later every 8 seconds. `what` has the bit 1 << role for each role wanted.
+pub async func scout(group: SocketAddr, interfaces: list[string], own: ZenohId, what: int, found: func(Hello): void): Task[void] {
+    var sockets: list[Datagrams] = [];
+    for (a in addressesFor(interfaces)) { sockets.push(Datagrams.by(a)); }
+    let b = Buffer.allocate(65536);
+    var question = b.filled();
+    safe { question = scoutingOut(ScoutingMessage.Question(Scout(PROTOCOL_VERSION, what, Some(own)))); }
+    var pause = 1000;
+    while (true) {
+        for (d in sockets) { d.send(question, group); }
+        let until = nowMs() + pause;
+        while (nowMs() < until) {
+            await sleep(Duration.milliseconds(25));
+            for (d in sockets) {
+                while (await d.receive(b) != 0) {
+                    safe {
+                        match scoutingIn(b) {
+                            Some(m) => { match m { ScoutingMessage.Reply(h) => { found(h); }, _ => {} } }
+                            None => {}
+                        }
+                    }
+                }
+            }
+        }
+        if (pause < 8000) { pause = pause * 2; }
+    }
+}
