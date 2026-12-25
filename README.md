@@ -49,13 +49,14 @@ The Loup toolchain (1.36) must be in `~/.loup/bin`, or in `$LOUP_HOME/bin`.
 
 ```bash
 tools/build.sh                  # build/zenohd, build/z_put, ...: static executables
-build/zenohd                    # a router on port 7447; -l tcp/127.0.0.1:7447 for this machine alone
+build/zenohd -l tcp/127.0.0.1:7447    # a router for this machine; without -l: port 7447 of all addresses
 build/z_sub 'demo/**'
 build/z_put demo/hello 'Hello'
 ```
 
 `examples/` has `z_put`, `z_sub`, `z_get`, `z_queryable` and `z_liveliness`.
 
+Without `-l` the router listens on `tcp/[::]:7447`, as Zenoh's does; where there is no IPv6 say `-l tcp/0.0.0.0:7447`.
 `zenohd` has no authentication: whoever can reach its port can read and write everything.
 
 ## Test

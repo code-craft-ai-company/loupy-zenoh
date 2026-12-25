@@ -11,10 +11,12 @@
 ## Known gaps in what is there
 
 - `zenohd` lets in clients only. Other routers and peers are refused with a message in its log.
-- It reads one message at a time for all clients, and a client that must not lose messages holds up who publishes to it for up
-  to 4 seconds; then it is closed.
+- It runs on one processor. A client that stops reading holds up who publishes to it with `block`, for up to 4 seconds; then it
+  is closed.
 - Session: no `undeclareKeyexpr`, no matching status for Loup publishers, no `Querier`, no advanced publishers and subscribers.
 - `TCP_NODELAY` is set by a system call for x86-64 Linux; other platforms do not build.
+- IPv6 locators are parsed, but were never tried: the machine that this was tested on has no IPv6.
+- Tested with Loup built from source; the unit tests ran with `loup-bootstrap test`, not yet with `loup test --strict`.
 - Locators take addresses, not host names.
 - Large messages are slower than upstream's by a factor of 10 to 30.
 
