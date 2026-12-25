@@ -1,0 +1,191 @@
+@mode(host.scripted)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+
+# A session's rules, without a network: messages in, messages and deliveries out.
+
+from debug.assert import (expect, expectEq);
+from system.text import (toBytes);
+from zenoh.protocol.body import (DataBody, QueryBody, ReplyBody, Value);
+from zenoh.protocol.core import (Encoding, QOS_BLOCK, Timestamp, WireExpr, ZenohId, fullExpr);
+from zenoh.protocol.network import (DECLARE_FINAL, DECLARE_KEYEXPR, DECLARE_TOKEN, Declare, NetworkMessage, Push, Request, Response,
+    ResponseFinal, TARGET_ALL, TARGET_ALL_COMPLETE, TARGET_BEST_MATCHING, UNDECLARE_TOKEN);
+from zenoh.session.core import (ONLY_REMOTE, ONLY_THIS_SESSION, SessionCore);
+from zenoh.session.types import (Delivery, Question, Reply, Sample);
+
+func value(text: string, time: int = -1): DataBody {
+    var t: Timestamp? = None;
+    if (time >= 0) { t = Some(Timestamp(time, ZenohId.parse("1"))); }
+    return DataBody(false, t, Encoding(0), toBytes(text), None, None);
+}
+func keyText(k: WireExpr): string { return if (k.scope > 0) { "#" + k.scope.to_string() + k.suffix } else { k.suffix }; }
+safe func sent(edits s: SessionCore): string {
+    var out: list[string] = [];
+    for (m in s.takeMessages()) {
+        match m {
+            NetworkMessage.Data(p) => { out.push("put " + keyText(p.key)); }
+            NetworkMessage.Query(q) => { out.push("ask " + keyText(q.key) + "?" + q.body.parameters + " c" + q.body.consolidation.to_string()); }
+            NetworkMessage.Answer(a) => { out.push("answer " + a.request.to_string() + " " + keyText(a.key)); }
+            NetworkMessage.AnswersEnd(e) => { out.push("end " + e.request.to_string()); }
+            NetworkMessage.Wish(i) => { out.push("wish " + i.id.to_string() + " m" + i.mode.to_string()); }
+            NetworkMessage.Declaration(d) => {
+                out.push("declare " + d.kind.to_string() + " " + d.id.to_string() + (match d.key { Some(k) => " " + keyText(k), None => "" }));
+            }
+            NetworkMessage.Admin => {}
+        }
+    }
+    return out.join(", ");
+}
+func sampleText(s: Sample): string { return (if (s.isDelete()) { "-" } else { "" }) + s.key + "=" + s.text(); }
+safe func delivered(edits s: SessionCore): string {
+    var out: list[string] = [];
+    for (d in s.takeDeliveries()) {
+        match d {
+            Delivery.ToSubscriber(id, x) => { out.push(id.to_string() + ":" + sampleText(x)); }
+            Delivery.ToQueryable(id, q) => { out.push(id.to_string() + "?" + q.key + "?" + q.parameters + "/" + q.handle.to_string()); }
+            Delivery.ToQuery(id, r) => {
+                match r.sample {
+                    Some(x) => { out.push(id.to_string() + ">" + sampleText(x)); }
+                    None => { let v: Value = r.error!; out.push(id.to_string() + "!" + v.payload.decode()); }
+                }
+            }
+            Delivery.QueryEnd(id) => { out.push(id.to_string() + "."); }
+        }
+    }
+    return out.join(", ");
+}
+safe func opened(): SessionCore {
+    let s = SessionCore(ZenohId.parse("a"));
+    s.connected();
+    return s;
+}
+func reply(id: int, key: string, d: DataBody): NetworkMessage {
+    return NetworkMessage.Answer(Response(id, fullExpr(key), 5, None, 0, ReplyBody.Sample(0, [], d)));
+}
+
+safe func test_publish_and_subscribe() {
+    let s = opened();
+    let id = s.subscribe("a/*");
+    let other = s.subscribe("b");
+    expectEq(sent(edits: s), "declare 2 1 a/*, declare 2 2 b", "declared");
+    s.put("a/x", value("1"), 5);
+    expectEq(sent(edits: s), "put a/x", "sent");
+    expectEq(delivered(edits: s), "1:a/x=1", "to its own subscriber");
+    s.put("a/x", value("1"), 5, ONLY_REMOTE);
+    expectEq(delivered(edits: s), "", "only to others");
+    s.put("a/x", value("1"), 5, ONLY_THIS_SESSION);
+    expectEq(delivered(edits: s), "1:a/x=1", "only here");
+    let sentNow = sent(edits: s);
+    s.messageIn(NetworkMessage.Declaration(Declare(-1, DECLARE_KEYEXPR, 9, Some(fullExpr("a")))));
+    s.messageIn(NetworkMessage.Data(Push(WireExpr(9, "/y", true), 5, value("2"))));
+    expectEq(delivered(edits: s), "1:a/y=2", "by number and rest");
+    s.unsubscribe(id);
+    expectEq(sent(edits: s), "declare 3 1", "undeclared");
+    s.messageIn(NetworkMessage.Data(Push(fullExpr("a/x"), 5, value("2"))));
+    expectEq(delivered(edits: s), "", "no longer");
+}
+
+safe func test_all_is_declared_again_after_a_new_connection() {
+    let s = SessionCore(ZenohId.parse("a"));
+    s.declareKeyexpr("long/name");
+    let a = s.subscribe("long/name");
+    let b = s.declareQueryable("q", true);
+    let c = s.declareToken("t");
+    let d = s.watchTokens("t/**", true);
+    expectEq(sent(edits: s), "", "not connected");
+    s.connected();
+    let all = "declare 0 1 long/name, declare 2 1 #1, declare 4 2 q, declare 6 3 t, wish 4 m3";
+    expectEq(sent(edits: s), all, "first");
+    s.disconnected();
+    s.connected();
+    expectEq(sent(edits: s), all, "again");
+}
+
+safe func test_queries_and_consolidation() {
+    let s = opened();
+    let latest = s.ask("a/**", "x=1", TARGET_BEST_MATCHING, 0, None, None, 5, 1000, 0);
+    expectEq(sent(edits: s), "ask a/**?x=1 c3", "auto is latest");
+    s.messageIn(reply(latest, "a/1", value("new", 20)));
+    s.messageIn(reply(latest, "a/1", value("old", 10)));
+    s.messageIn(reply(latest, "a/2", value("first")));
+    s.messageIn(reply(latest, "a/2", value("second")));
+    s.messageIn(reply(latest, "b", value("not asked for")));
+    expectEq(delivered(edits: s), "", "only at the end");
+    s.messageIn(NetworkMessage.AnswersEnd(ResponseFinal(latest, 5)));
+    expectEq(delivered(edits: s), "1>a/1=new, 1>a/2=second, 1.", "latest");
+    let monotonic = s.ask("a/**", "", TARGET_BEST_MATCHING, 2, None, None, 5, 1000, 0);
+    s.messageIn(reply(monotonic, "a/1", value("one", 10)));
+    s.messageIn(reply(monotonic, "a/1", value("three", 30)));
+    s.messageIn(reply(monotonic, "a/1", value("two", 20)));
+    expectEq(delivered(edits: s), "2>a/1=one, 2>a/1=three", "monotonic");
+    let none = s.ask("a/**", "_anyke", TARGET_BEST_MATCHING, 1, None, None, 5, 5000, 0);
+    s.messageIn(reply(none, "b", value("x", 30)));
+    s.messageIn(reply(none, "b", value("y", 20)));
+    expectEq(delivered(edits: s), "3>b=x, 3>b=y", "none");
+    s.tick(1000);
+    expectEq(delivered(edits: s), "2!Timeout, 2.", "timeout");
+    s.disconnected();
+    expectEq(delivered(edits: s), "3.", "nobody is left to answer");
+    let alone = s.ask("a", "", TARGET_BEST_MATCHING, 0, None, None, 5, 1000, 0);
+    expectEq(delivered(edits: s), "4.", "nobody is there");
+}
+
+safe func test_queryables() {
+    let s = opened();
+    let one = s.declareQueryable("a/*", false);
+    let two = s.declareQueryable("a/x", true);
+    let declared = sent(edits: s);
+    let body = QueryBody(0, "p", None, None, None);
+    s.messageIn(NetworkMessage.Query(Request(77, fullExpr("a/x"), 5, TARGET_ALL, 0, 0, body)));
+    expectEq(delivered(edits: s), "1?a/x?p/3, 2?a/x?p/4", "both");
+    s.answer(3, "a/x", value("v"));
+    s.finish(3);
+    expectEq(sent(edits: s), "answer 77 a/x", "one is not done");
+    var refused = false;
+    try { s.answer(4, "b", value("v")); } catch (Exception as e) { refused = true; }
+    expect(refused, "not what was asked for");
+    s.fail(4, Value(Encoding(0), b"no"));
+    s.finish(4);
+    s.finish(4);
+    s.answer(4, "a/x", value("late"));
+    expectEq(sent(edits: s), "answer 77 , end 77", "done once");
+    s.messageIn(NetworkMessage.Query(Request(78, fullExpr("a/*"), 5, TARGET_ALL_COMPLETE, 0, 0, body)));
+    expectEq(delivered(edits: s), "2?a/*?p/5", "complete ones");
+    s.messageIn(NetworkMessage.Query(Request(79, fullExpr("zz"), 5, TARGET_ALL, 0, 0, body)));
+    expectEq(sent(edits: s), "end 79", "none");
+}
+
+safe func test_a_session_answers_itself() {
+    let s = opened();
+    let q = s.declareQueryable("a", true);
+    let id = s.ask("a", "", TARGET_BEST_MATCHING, 0, None, None, 5, 1000, 0);
+    expectEq(delivered(edits: s), "1?a?/3", "asked");
+    s.answer(3, "a", value("me"));
+    s.finish(3);
+    expectEq(delivered(edits: s), "", "others may answer");
+    s.messageIn(NetworkMessage.AnswersEnd(ResponseFinal(id, 5)));
+    expectEq(delivered(edits: s), "2>a=me, 2.", "all are done");
+}
+
+func token(interest: int, id: int, key: string): NetworkMessage {
+    return NetworkMessage.Declaration(Declare(interest, DECLARE_TOKEN, id, Some(fullExpr(key))));
+}
+
+safe func test_liveliness() {
+    let s = opened();
+    let all = s.watchTokens("t/**", true);
+    let new_ = s.watchTokens("t/*", false);
+    s.messageIn(token(all, 10, "t/a"));
+    s.messageIn(token(all, 10, "t/a"));
+    expectEq(delivered(edits: s), "1:t/a=", "what there was");
+    s.messageIn(token(-1, 11, "t/b"));
+    expectEq(delivered(edits: s), "1:t/b=, 2:t/b=", "what comes");
+    s.messageIn(NetworkMessage.Declaration(Declare(-1, UNDECLARE_TOKEN, 11, None)));
+    expectEq(delivered(edits: s), "1:-t/b=, 2:-t/b=", "what goes");
+    let q = s.askTokens("t/**", 1000, 0);
+    expectEq(sent(edits: s), "wish 1 m3, wish 2 m2, wish 3 m1", "wishes");
+    s.messageIn(token(q, 0, "t/a"));
+    s.messageIn(NetworkMessage.Declaration(Declare(q, DECLARE_FINAL, 0, None)));
+    expectEq(delivered(edits: s), "3>t/a=, 3.", "asked");
+    s.disconnected();
+    expectEq(delivered(edits: s), "1:-t/a=, 2:-t/a=", "gone with the connection");
+}

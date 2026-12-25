@@ -1,0 +1,63 @@
+@mode(host.dual)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+# Ports: zenoh/src/net/routing/dispatcher/resource.rs (partial)
+
+# The numbers that the two sides of a link give to key expressions, so that messages need not spell them out.
+
+from zenoh.error import (ZenohError, E_ZENOH_PROTOCOL);
+from zenoh.keyexpr import (checkKeyexpr);
+from zenoh.protocol.core import (WireExpr);
+
+pub class KeyNames {
+    let _mine: dict[int, string];
+    let _numbers: dict[string, int];
+    let _theirs: dict[int, string];
+
+    pub func constructor() {
+        self._mine = {};
+        self._numbers = {};
+        self._theirs = {};
+    }
+
+    ## The number that this side gave to the key expression, 0 if none.
+    pub func numberOf(key: string): int { return self._numbers.get(key).unwrap_or(0); }
+    ## Give it a number, which is to be declared to the other side; 0 when there are none left.
+    pub safe modifier func give(key: string): int {
+        let n = self._mine.length() + 1;
+        if (n > 0xFFFF) { return 0; }
+        self._mine.set(n, key);
+        self._numbers.set(key, n);
+        return n;
+    }
+    pub func given(): list[string] { return self._numbers.keys(); }
+
+    pub safe modifier func learn(number: int, key: string): void {
+        self._theirs.set(number, key);
+    }
+    pub safe modifier func unlearn(number: int): void {
+        let old = self._theirs.remove(number);
+    }
+    pub safe modifier func forgetTheirs(): void {
+        self._theirs.clear();
+    }
+
+    ## How to write the key expression in a message.
+    pub func shortened(key: string): WireExpr {
+        let n = self.numberOf(key);
+        if (n > 0) { return WireExpr(n, "", true); }
+        return WireExpr(0, key, false);
+    }
+    ## The key expression of a message that came in. It is a valid one.
+    pub func spelledOut(x: WireExpr): string {
+        if (x.scope == 0) { return checkKeyexpr(x.suffix); }
+        let from_ = if (x.bySender) { self._theirs } else { self._mine };
+        match from_.get(x.scope) {
+            Some(prefix) => {
+                if (x.suffix == "") { return prefix; }
+                return checkKeyexpr(prefix + x.suffix);
+            }
+            None => { throw ZenohError(E_ZENOH_PROTOCOL, "a key expression has the undeclared number " + x.scope.to_string()); }
+        }
+    }
+}

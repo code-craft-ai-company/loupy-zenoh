@@ -1,0 +1,423 @@
+@mode(host.dual)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+# Ports: io/zenoh-transport/src/unicast/establishment/open.rs (partial)
+# Ports: io/zenoh-transport/src/unicast/establishment/accept.rs (partial)
+# Ports: io/zenoh-transport/src/unicast/establishment/ext/qos.rs (partial)
+# Ports: io/zenoh-transport/src/unicast/establishment/ext/patch.rs
+# Ports: io/zenoh-transport/src/unicast/universal/rx.rs
+# Ports: io/zenoh-transport/src/common/seq_num.rs
+# Ports: io/zenoh-transport/src/common/defragmentation.rs
+# Ports: io/zenoh-transport/src/common/priority.rs (partial)
+
+# One connection between two nodes, without the connection: bytes that came in go to `received`, what is to be sent comes
+# from `nextOutput`, the time is told by who calls. A link does the handshake, numbers and batches messages, puts fragments
+# together, sends signs of life, and notices when the other side is gone.
+
+from io.buffer import (Buffer, BufferView);
+from zenoh.error import (ZenohError, E_ZENOH_CLOSED, E_ZENOH_CONNECT, E_ZENOH_PROTOCOL);
+from zenoh.protocol.core import (CLIENT, PRIORITY_DATA, PROTOCOL_VERSION, ZenohId, roleName);
+from zenoh.protocol.network import (NetworkMessage, isNetworkHeader, readNetwork);
+from zenoh.protocol.transport import (Close, DEFAULT_BATCH, DEFAULT_RESOLUTION, Fragment, FrameHead, INIT_PATCH, INIT_QOS, Init,
+    Open, TransportMessage, CLOSE_CONNECTION_TO_SELF, CLOSE_EXPIRED, CLOSE_GENERIC, CLOSE_INVALID, CLOSE_UNSUPPORTED,
+    closeReason, readTransport, writeTransport);
+from zenoh.protocol.wire import (WireExt, WireReader, WireWriter, extWith, unitExt, z64Ext);
+from zenoh.transport.outbox import (Outbox);
+
+pub class LinkConfig {
+    pub let id: ZenohId;
+    pub let role: int;
+    ## Milliseconds after which the other side may think this node gone. A sign of life is sent four times in it.
+    pub let lease: int;
+    ## The largest batch, in bytes: at most 65535.
+    pub let batch: int;
+    ## The largest message that is put together from fragments.
+    pub let maxMessage: int;
+    pub func constructor(id: ZenohId, role: int, lease: int = 10000, batch: int = DEFAULT_BATCH, maxMessage: int = 1073741824) {
+        if (batch < 128 or batch > DEFAULT_BATCH) { throw ZenohError(E_ZENOH_CONNECT, "a batch has 128 to 65535 bytes"); }
+        self.id = id;
+        self.role = role;
+        self.lease = lease;
+        self.batch = batch;
+        self.maxMessage = maxMessage;
+    }
+}
+
+pub enum LinkEvent {
+    ## The handshake is done: the other node's id, and its role.
+    Up(ZenohId, int),
+    Message(NetworkMessage),
+    ## The link is over, and why. Nothing comes after it.
+    Down(string)
+}
+
+# What a link waits for.
+const WAITS_INIT: int = 0;
+const WAITS_OPEN: int = 1;
+const IS_UP: int = 2;
+const IS_DOWN: int = 3;
+
+## The highest sequence number of a resolution (two bits of it).
+pub func numberMask(resolution: int): int {
+    let bits = resolution & 3;
+    if (bits == 0) { return 0x7F; }
+    if (bits == 1) { return 0x3FFF; }
+    return 0x0FFFFFFF;
+}
+## Whether `next` comes after `last`: less than half of all numbers on.
+pub func comesAfter(last: int, next: int, mask: int): bool {
+    let gap = (next - last) & mask;
+    return gap != 0 and gap <= (mask >> 1);
+}
+
+func smaller(a: int, b: int): int { return if (a < b) { a } else { b }; }
+
+# Where the numbering of messages begins: any number does, but the same one for the same two nodes.
+func firstNumberOf(a: ZenohId, b: ZenohId, mask: int): int {
+    var h = 5381;
+    for (var i = 0; i < a.data.length(); i = i + 1) { h = (h * 33 + a.data[i]) & 0xFFFFFFFF; }
+    for (var i = 0; i < b.data.length(); i = i + 1) { h = (h * 33 + b.data[i]) & 0xFFFFFFFF; }
+    return h & mask;
+}
+
+# What came in with one priority and one reliability.
+class Incoming {
+    var _last: int;
+    var _parts: list[bytes];
+    var _size: int;
+    var _lastPart: int;
+    func constructor(first: int, mask: int) {
+        self._last = (first - 1) & mask;
+        self._parts = [];
+        self._size = 0;
+        self._lastPart = 0;
+    }
+    # Whether the number is a new one, which it then becomes the last of.
+    safe modifier func accepts(number: int, mask: int): bool {
+        if (number > mask) { throw ZenohError(E_ZENOH_PROTOCOL, "a sequence number above the agreed resolution"); }
+        if (not comesAfter(self._last, number, mask)) { return false; }
+        self._last = number;
+        return true;
+    }
+    safe modifier func forget(): void {
+        self._parts = [];
+        self._size = 0;
+    }
+    # The whole message, when this part is its last.
+    safe modifier func add(p: Fragment, mask: int, marked: bool, max: int): bytes? {
+        if (marked) {
+            if (p.isFirst) { self.forget(); }
+            if (p.isDropped or (not p.isFirst and self._parts.length() == 0)) {
+                self.forget();
+                return None;
+            }
+        }
+        let expected = (self._lastPart + 1) & mask;
+        if (self._parts.length() > 0 and p.number != expected or self._size + p.part.length() > max) {
+            # (a part is missing, or this is too much: the message is lost, the link is not)
+            self.forget();
+            return None;
+        }
+        self._parts.push(p.part);
+        self._size = self._size + p.part.length();
+        self._lastPart = p.number;
+        if (p.more) { return None; }
+        let all = Buffer.allocate(self._size + 1);
+        for (x in self._parts) { if (x.length() > 0) { all.append(BufferView.of(x)); } }
+        self.forget();
+        return Some(all.filled().toBytes());
+    }
+}
+
+pub class Link {
+    let _config: LinkConfig;
+    let _opens: bool;
+    var _state: int;
+    var _peer: ZenohId?;
+    var _peerRole: int;
+    var _batch: int;
+    var _mask: int;
+    var _qos: bool;
+    var _patch: int;
+    var _cookie: bytes;
+    # Of the other side: how long it may be silent, and when it last was heard.
+    var _peerLease: int;
+    var _heard: int;
+    var _sent: int;
+    # Bytes that are not yet a whole batch.
+    let _in: Buffer;
+    # Batches of the handshake, and of the link's own messages, which go before all others.
+    var _first: list[WireWriter];
+    var _outbox: Outbox?;
+    var _incoming: list[Incoming];
+    var _events: list[LinkEvent];
+
+    pub func constructor(config: LinkConfig, opens: bool, now: int) {
+        self._config = config;
+        self._opens = opens;
+        self._state = WAITS_INIT;
+        self._peer = None;
+        self._peerRole = CLIENT;
+        self._batch = config.batch;
+        self._mask = numberMask(DEFAULT_RESOLUTION);
+        self._qos = false;
+        self._patch = 0;
+        self._cookie = b"";
+        self._peerLease = config.lease;
+        self._heard = now;
+        self._sent = now;
+        self._in = Buffer.allocate(262144);
+        self._first = [];
+        self._outbox = None;
+        self._incoming = [];
+        self._events = [];
+        if (opens) {
+            let i = Init(false, PROTOCOL_VERSION, config.role, config.id, DEFAULT_RESOLUTION, config.batch, b"",
+                [unitExt(INIT_QOS), z64Ext(7, 1)]);
+            var w = WireWriter(64);
+            writeTransport(edits: w, TransportMessage.Greeting(i));
+            self._first.push(w);
+        }
+    }
+
+    pub func isUp(): bool { return self._state == IS_UP; }
+    pub func isDown(): bool { return self._state == IS_DOWN; }
+    ## Whether the two sides agreed on messages of several priorities.
+    pub func hasPriorities(): bool { return self._qos; }
+
+    ## What happened since the last call.
+    pub safe modifier func takeEvents(): list[LinkEvent] {
+        let out = self._events;
+        self._events = [];
+        return out;
+    }
+
+    safe modifier func _putFirst(m: TransportMessage): void {
+        var w = WireWriter(64);
+        writeTransport(edits: w, m);
+        self._first.push(w);
+    }
+    safe modifier func _end(why: string): void {
+        if (self._state == IS_DOWN) { return; }
+        self._state = IS_DOWN;
+        self._events.push(LinkEvent.Down(why));
+    }
+    # Say goodbye, and be down.
+    safe modifier func _refuse(reason: int, why: string): void {
+        if (self._state == IS_DOWN) { return; }
+        self._putFirst(TransportMessage.Closing(Close(reason, self._state == IS_UP)));
+        self._end(why);
+    }
+    ## End the link: the goodbye is still to be sent.
+    pub safe modifier func close(reason: int = CLOSE_GENERIC): void { self._refuse(reason, "closed here"); }
+    ## The connection is gone.
+    pub safe modifier func lost(why: string): void { self._end(why); }
+
+    ## Send a message, as soon as its priority's turn comes. What has `reliable` false may be lost.
+    pub safe modifier func send(m: NetworkMessage, reliable: bool = true): void {
+        match self._outbox {
+            Some(o) => {
+                if (self._state != IS_UP) { throw ZenohError(E_ZENOH_CLOSED, "the link is closed"); }
+                o.push(m, reliable);
+            }
+            None => { throw ZenohError(E_ZENOH_CLOSED, "the link is not open yet"); }
+        }
+    }
+    ## Bytes that wait to be sent before a new message of this priority.
+    pub func waiting(priority: int): int {
+        match self._outbox {
+            Some(o) => { return o.waiting(priority); }
+            None => { return 0; }
+        }
+    }
+    pub func hasOutput(): bool {
+        if (self._first.length() > 0) { return true; }
+        if (self._state != IS_UP) { return false; }
+        match self._outbox {
+            Some(o) => { return not o.isEmpty(); }
+            None => { return false; }
+        }
+    }
+    ## Put batches that are to be sent, each with its length before it, into `into` as far as they fit. Whether there were any.
+    pub safe modifier func nextOutput(into: Buffer, now: int): bool {
+        var any = false;
+        for (w in self._first) {
+            framed(w, into);
+            any = true;
+        }
+        self._first = [];
+        if (self._state == IS_UP) {
+            let o: Outbox = self._outbox!;
+            while (into.capacity() - into.length() >= self._batch + 2) {
+                match o.take() {
+                    Some(w) => {
+                        framed(w, into);
+                        any = true;
+                    }
+                    None => { break; }
+                }
+            }
+        }
+        if (any) { self._sent = now; }
+        return any;
+    }
+
+    ## Time has passed: a sign of life may be due, or the other side has been silent for too long.
+    pub safe modifier func tick(now: int): void {
+        if (self._state == IS_DOWN) { return; }
+        if (now - self._heard > self._peerLease) {
+            self._refuse(CLOSE_EXPIRED, "the other side has been silent for " + self._peerLease.to_string() + " ms");
+            return;
+        }
+        if (self._state == IS_UP and now - self._sent >= self._config.lease / 4 and not self.hasOutput()) {
+            self._putFirst(TransportMessage.Alive);
+        }
+    }
+    ## Nothing was read for a while for a reason on this side: the other side's silence counts from now.
+    pub safe modifier func heard(now: int): void { self._heard = now; }
+
+    ## Where the bytes that come in are to be put; then tell `received`. It always has room for some.
+    pub func room(): Buffer {
+        if (self._in._freeLength() < 65536) {
+            # (what is there moves to the front)
+            let rest = self._in.filled().toBytes();
+            self._in.clear();
+            if (rest.length() > 0) { self._in.append(BufferView.of(rest)); }
+        }
+        return self._in;
+    }
+    pub safe modifier func received(now: int): void {
+        self._heard = now;
+        let b = self._in;
+        while (self._state != IS_DOWN and b.length() >= 2) {
+            let v = b.filled();
+            let size = v.byteAt(0) | (v.byteAt(1) << 8);
+            if (b.length() < size + 2) { return; }
+            let data = v.slice(2, size + 2).toBytes();
+            b.discard(size + 2);
+            try {
+                self._batchIn(data);
+            } catch (Exception as e) {
+                self._refuse(CLOSE_INVALID, e.message);
+            }
+        }
+    }
+
+    safe modifier func _batchIn(data: bytes): void {
+        let r = WireReader(data);
+        while (r.remaining() > 0 and self._state != IS_DOWN) {
+            match readTransport(edits: r) {
+                TransportMessage.Greeting(i) => { self._greeted(i); }
+                TransportMessage.Opening(o) => { self._opened(o); }
+                TransportMessage.Closing(c) => { self._end("closed by the other side: " + closeReason(c.reason)); }
+                TransportMessage.Alive => {}
+                TransportMessage.Messages(f) => {
+                    let channel = self._channel(f.priority, f.reliable);
+                    let isNew = channel.accepts(f.number, self._mask);
+                    while (r.remaining() > 0 and isNetworkHeader(r.peek())) {
+                        let m = readNetwork(edits: r);
+                        if (isNew) { self._messageIn(m); }
+                    }
+                }
+                TransportMessage.Part(p) => {
+                    let channel = self._channel(p.priority, p.reliable);
+                    if (channel.accepts(p.number, self._mask)) {
+                        match channel.add(p, self._mask, self._patch >= 1, self._config.maxMessage) {
+                            Some(whole) => {
+                                let w = WireReader(whole);
+                                let m = readNetwork(edits: w);
+                                self._messageIn(m);
+                            }
+                            None => {}
+                        }
+                    } else {
+                        channel.forget();
+                    }
+                }
+                TransportMessage.Admin => {}
+            }
+        }
+    }
+    safe modifier func _messageIn(m: NetworkMessage): void {
+        match m {
+            NetworkMessage.Admin => {}
+            _ => { self._events.push(LinkEvent.Message(m)); }
+        }
+    }
+    func _channel(priority: int, reliable: bool): Incoming {
+        if (self._state != IS_UP) { throw ZenohError(E_ZENOH_PROTOCOL, "a message before the link is open"); }
+        if (not self._qos) {
+            if (priority != PRIORITY_DATA) { throw ZenohError(E_ZENOH_PROTOCOL, "a priority that was not agreed on"); }
+            return self._incoming[if (reliable) { 0 } else { 1 }];
+        }
+        return self._incoming[priority * 2 + (if (reliable) { 0 } else { 1 })];
+    }
+
+    safe modifier func _greeted(i: Init): void {
+        if (self._state != WAITS_INIT or i.isAck != self._opens) { throw ZenohError(E_ZENOH_PROTOCOL, "a greeting out of turn"); }
+        if (i.version != PROTOCOL_VERSION) {
+            self._refuse(CLOSE_INVALID, "the other side has version " + i.version.to_string() + " of the protocol, not 9");
+            return;
+        }
+        if (i.id.equals(self._config.id)) {
+            self._refuse(CLOSE_CONNECTION_TO_SELF, "the other side has the same id");
+            return;
+        }
+        self._peer = Some(i.id);
+        self._peerRole = i.role;
+        let hasQos = match extWith(i.exts, INIT_QOS) { Some(x) => true, None => false };
+        let theirPatch = match extWith(i.exts, INIT_PATCH) { Some(x) => x.value, None => 0 };
+        if (self._opens) {
+            if ((i.resolution & 3) > (DEFAULT_RESOLUTION & 3) or (i.resolution >> 2) > (DEFAULT_RESOLUTION >> 2)
+                or i.batch > self._batch or theirPatch > 1) {
+                throw ZenohError(E_ZENOH_PROTOCOL, "the other side answers with more than was offered");
+            }
+        }
+        # (each side's highest, or what the other side has less of)
+        let resolution = smaller(i.resolution & 3, 2) | (smaller(i.resolution >> 2, 2) << 2);
+        self._mask = numberMask(resolution);
+        self._batch = smaller(self._batch, i.batch);
+        if (self._batch < 128) { throw ZenohError(E_ZENOH_PROTOCOL, "batches of " + i.batch.to_string() + " bytes are too small"); }
+        self._qos = hasQos;
+        self._patch = if (theirPatch >= 1) { 1 } else { 0 };
+        self._state = WAITS_OPEN;
+        if (self._opens) {
+            let o = Open(false, self._config.lease, firstNumberOf(self._config.id, i.id, self._mask), i.cookie, []);
+            self._putFirst(TransportMessage.Opening(o));
+            return;
+        }
+        # (upstream's cookie holds what the other side said, so as not to keep it; here the link is kept, and it only has to
+        # come back)
+        self._cookie = self._config.id.data;
+        var exts: list[WireExt] = [];
+        if (hasQos) { exts.push(unitExt(INIT_QOS)); }
+        if (self._patch >= 1) { exts.push(z64Ext(7, 1)); }
+        let ack = Init(true, PROTOCOL_VERSION, self._config.role, self._config.id, resolution, self._batch, self._cookie, exts);
+        self._putFirst(TransportMessage.Greeting(ack));
+    }
+
+    safe modifier func _opened(o: Open): void {
+        if (self._state != WAITS_OPEN or o.isAck != self._opens) { throw ZenohError(E_ZENOH_PROTOCOL, "an opening out of turn"); }
+        if (not self._opens and o.cookie != self._cookie) { throw ZenohError(E_ZENOH_PROTOCOL, "the cookie is another one"); }
+        let peer: ZenohId = self._peer!;
+        let first = firstNumberOf(self._config.id, peer, self._mask);
+        if (not self._opens) {
+            let ack = Open(true, self._config.lease, first, b"", []);
+            self._putFirst(TransportMessage.Opening(ack));
+        }
+        if (o.firstNumber > self._mask) { throw ZenohError(E_ZENOH_PROTOCOL, "a first number above the agreed resolution"); }
+        self._peerLease = o.lease;
+        self._outbox = Some(Outbox(self._batch, self._mask, self._qos, first));
+        var incoming: list[Incoming] = [];
+        for (var i = 0; i < (if (self._qos) { 16 } else { 2 }); i = i + 1) { incoming.push(Incoming(o.firstNumber, self._mask)); }
+        self._incoming = incoming;
+        self._state = IS_UP;
+        self._events.push(LinkEvent.Up(peer, self._peerRole));
+    }
+}
+
+func framed(w: WireWriter, into: Buffer): void {
+    let n = w.length();
+    into.append(BufferView.of(bytesFromInts([n & 255, n >> 8])));
+    into.append(w.view());
+}

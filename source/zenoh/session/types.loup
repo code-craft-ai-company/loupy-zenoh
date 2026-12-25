@@ -1,0 +1,73 @@
+@mode(host.dual)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+# Ports: zenoh/src/api/sample.rs (partial)
+# Ports: zenoh/src/api/query.rs (partial)
+# Ports: zenoh/src/api/queryable.rs (partial)
+
+# What a session gives to its users.
+
+from zenoh.protocol.body import (DataBody, SourceInfo, Value);
+from zenoh.protocol.core import (Encoding, Qos, Timestamp, ZenohId, qosOf);
+
+## A value that was put for a key, or that a key was deleted.
+pub class Sample {
+    pub let key: string;
+    pub let body: DataBody;
+    pub let qosBits: int;
+    pub func constructor(key: string, body: DataBody, qosBits: int) {
+        self.key = key;
+        self.body = body;
+        self.qosBits = qosBits;
+    }
+    pub func isDelete(): bool { return self.body.isDelete; }
+    pub func payload(): bytes { return self.body.payload; }
+    ## The payload as UTF-8 text; an exception if it is not that.
+    pub func text(): string { return self.body.payload.decode(); }
+    pub func encoding(): Encoding { return self.body.encoding; }
+    pub func timestamp(): Timestamp? { return self.body.timestamp; }
+    pub func attachment(): bytes? { return self.body.attachment; }
+    pub func source(): SourceInfo? { return self.body.source; }
+    pub func qos(): Qos { return qosOf(self.qosBits); }
+}
+
+## One answer to a query: a sample, or an error.
+pub class Reply {
+    pub let sample: Sample?;
+    pub let error: Value?;
+    ## The node that answered, if it said so.
+    pub let replier: ZenohId?;
+    pub func constructor(sample: Sample?, error: Value?, replier: ZenohId?) {
+        self.sample = sample;
+        self.error = error;
+        self.replier = replier;
+    }
+}
+
+## A query as a queryable gets it.
+pub class Question {
+    ## Which of the session's queries it is, for the answers.
+    pub let handle: int;
+    pub let key: string;
+    pub let parameters: string;
+    pub let value: Value?;
+    pub let attachment: bytes?;
+    pub let source: SourceInfo?;
+    pub func constructor(handle: int, key: string, parameters: string, value: Value?, attachment: bytes?, source: SourceInfo?) {
+        self.handle = handle;
+        self.key = key;
+        self.parameters = parameters;
+        self.value = value;
+        self.attachment = attachment;
+        self.source = source;
+    }
+}
+
+## What is to be handed to whom.
+pub enum Delivery {
+    ToSubscriber(int, Sample),
+    ToQueryable(int, Question),
+    ToQuery(int, Reply),
+    ## There are no more answers to this query.
+    QueryEnd(int)
+}

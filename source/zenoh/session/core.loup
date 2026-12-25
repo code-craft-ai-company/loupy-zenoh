@@ -1,0 +1,559 @@
+@mode(host.dual)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+# Ports: zenoh/src/api/session.rs (partial)
+# Ports: zenoh/src/api/liveliness.rs (partial)
+
+# A session's state and rules, without the connection: what the program asks for becomes messages (`takeMessages`), messages
+# that came in become deliveries (`takeDeliveries`).
+
+from zenoh.error import (ZenohError, E_ZENOH_ARGUMENT, E_ZENOH_CLOSED);
+from zenoh.keyexpr import (checkKeyexpr, intersects, isConcrete);
+from zenoh.parameters import (acceptsAnyKey, parameter);
+from zenoh.protocol.body import (CONSOLIDATION_AUTO, CONSOLIDATION_LATEST, CONSOLIDATION_MONOTONIC, CONSOLIDATION_NONE, DataBody,
+    QueryBody, ReplyBody, SourceInfo, Value);
+from zenoh.protocol.core import (Encoding, QOS_BLOCK, QOS_DEFAULT, Timestamp, WireExpr, ZenohId, fullExpr);
+from zenoh.protocol.network import (DECLARE_FINAL, DECLARE_KEYEXPR, DECLARE_QUERYABLE, DECLARE_SUBSCRIBER, DECLARE_TOKEN, Declare,
+    Interest, MODE_CURRENT, MODE_CURRENT_FUTURE, MODE_FINAL, MODE_FUTURE, NetworkMessage, Push, Request, Response, ResponseFinal,
+    TARGET_ALL_COMPLETE, TARGET_BEST_MATCHING, UNDECLARE_KEYEXPR, UNDECLARE_QUERYABLE, UNDECLARE_SUBSCRIBER, UNDECLARE_TOKEN,
+    WANTS_KEYEXPRS, WANTS_TOKENS);
+from zenoh.session.names import (KeyNames);
+from zenoh.session.types import (Delivery, Question, Reply, Sample);
+
+## Who gets what a session puts, or asks.
+pub const EVERYONE: int = 3;
+pub const ONLY_REMOTE: int = 1;
+pub const ONLY_THIS_SESSION: int = 2;
+
+class Subscription {
+    pub let id: int;
+    pub let key: string;
+    pub func constructor(id: int, key: string) {
+        self.id = id;
+        self.key = key;
+    }
+}
+class Answerer {
+    pub let id: int;
+    pub let key: string;
+    pub let complete: bool;
+    pub func constructor(id: int, key: string, complete: bool) {
+        self.id = id;
+        self.key = key;
+        self.complete = complete;
+    }
+}
+class TokenWatch {
+    pub let id: int;
+    pub let key: string;
+    pub let history: bool;
+    # The tokens that it was told of, by number.
+    pub let told: dict[int, bool];
+    pub func constructor(id: int, key: string, history: bool) {
+        self.id = id;
+        self.key = key;
+        self.history = history;
+        self.told = {};
+    }
+    # Whether the token is new to it.
+    pub safe modifier func tell(id: int): bool {
+        if (self.told.contains(id)) { return false; }
+        self.told.set(id, true);
+        return true;
+    }
+    pub safe modifier func untell(id: int): void { let known = self.told.remove(id); }
+}
+# A query of this session that is being answered.
+class Asked {
+    pub let id: int;
+    pub let key: string;
+    pub let anyKey: bool;
+    pub let consolidation: int;
+    pub let deadline: int;
+    # Of tokens, not of queryables.
+    pub let isLiveliness: bool;
+    # From how many sides the end is still to come: the network, and the session itself.
+    pub var ends: int;
+    # The latest answer for each key, in the order of the keys' first ones.
+    pub let latest: dict[string, Reply];
+    pub func constructor(id: int, key: string, anyKey: bool, consolidation: int, deadline: int, isLiveliness: bool, ends: int) {
+        self.id = id;
+        self.key = key;
+        self.anyKey = anyKey;
+        self.consolidation = consolidation;
+        self.deadline = deadline;
+        self.isLiveliness = isLiveliness;
+        self.ends = ends;
+        self.latest = {};
+    }
+    pub safe modifier func ended(): bool {
+        self.ends = self.ends - 1;
+        return self.ends <= 0;
+    }
+}
+# How many of the queryables that got the same query are not done.
+class Remaining {
+    pub var count: int;
+    pub func constructor(count: int) { self.count = count; }
+    pub safe modifier func less(): int {
+        self.count = self.count - 1;
+        return self.count;
+    }
+}
+# A query that this session's queryables are to answer.
+class Answering {
+    pub let request: int;
+    pub let isLocal: bool;
+    pub let key: string;
+    pub let anyKey: bool;
+    pub let qos: int;
+    pub let entity: int;
+    pub let left: Remaining;
+    pub func constructor(request: int, isLocal: bool, key: string, anyKey: bool, qos: int, entity: int, left: Remaining) {
+        self.request = request;
+        self.isLocal = isLocal;
+        self.key = key;
+        self.anyKey = anyKey;
+        self.qos = qos;
+        self.entity = entity;
+        self.left = left;
+    }
+}
+
+# Whether a sample is as late as another. One without a timestamp is before all that have one.
+func notBefore(a: Timestamp?, b: Timestamp?): bool {
+    match b {
+        Some(old) => {
+            match a {
+                Some(new_) => { return new_.compare(old) >= 0; }
+                None => { return false; }
+            }
+        }
+        None => { return true; }
+    }
+}
+
+pub class SessionCore {
+    pub let id: ZenohId;
+    let _names: KeyNames;
+    let _subscriptions: dict[int, Subscription];
+    let _answerers: dict[int, Answerer];
+    let _tokens: dict[int, string];
+    let _watches: dict[int, TokenWatch];
+    let _asked: dict[int, Asked];
+    let _answering: dict[int, Answering];
+    # The tokens that the other side told of.
+    let _theirTokens: dict[int, string];
+    # Which subscriptions match a key: for the keys that were seen lately.
+    let _matching: dict[string, list[int]];
+    var _nextId: int;
+    var _connected: bool;
+    var _messages: list[NetworkMessage];
+    var _deliveries: list[Delivery];
+
+    pub func constructor(id: ZenohId) {
+        self.id = id;
+        self._names = KeyNames();
+        self._subscriptions = {};
+        self._answerers = {};
+        self._tokens = {};
+        self._watches = {};
+        self._asked = {};
+        self._answering = {};
+        self._theirTokens = {};
+        self._matching = {};
+        self._nextId = 1;
+        self._connected = false;
+        self._messages = [];
+        self._deliveries = [];
+    }
+
+    pub func isConnected(): bool { return self._connected; }
+    pub safe modifier func takeMessages(): list[NetworkMessage] {
+        let out = self._messages;
+        self._messages = [];
+        return out;
+    }
+    pub safe modifier func takeDeliveries(): list[Delivery] {
+        let out = self._deliveries;
+        self._deliveries = [];
+        return out;
+    }
+    pub func hasDeliveries(): bool { return self._deliveries.length() > 0; }
+
+    safe modifier func _fresh(): int {
+        let n = self._nextId;
+        self._nextId = n + 1;
+        return n;
+    }
+    safe modifier func _send(m: NetworkMessage): void { if (self._connected) { self._messages.push(m); } }
+    safe modifier func _declare(kind: int, id: int, key: WireExpr?, complete: bool = false): void {
+        if (self._connected) {
+            let d = Declare(0 - 1, kind, id, key, complete);
+            self._messages.push(NetworkMessage.Declaration(d));
+        }
+    }
+    safe modifier func _deliver(d: Delivery): void { self._deliveries.push(d); }
+
+    # ---- the connection ----
+
+    ## The link is open, a first time or again: the other side is told of all that this session has.
+    pub safe modifier func connected(): void {
+        self._connected = true;
+        for (key in self._names.given()) { self._declare(DECLARE_KEYEXPR, self._names.numberOf(key), Some(fullExpr(key))); }
+        for (s in self._subscriptions.values()) { self._declare(DECLARE_SUBSCRIBER, s.id, Some(self._names.shortened(s.key))); }
+        for (a in self._answerers.values()) {
+            self._declare(DECLARE_QUERYABLE, a.id, Some(self._names.shortened(a.key)), a.complete);
+        }
+        for (id in self._tokens.keys()) {
+            let key: string = self._tokens.get(id).unwrap();
+            self._declare(DECLARE_TOKEN, id, Some(self._names.shortened(key)));
+        }
+        for (w in self._watches.values()) {
+            self._wish(w.id, if (w.history) { MODE_CURRENT_FUTURE } else { MODE_FUTURE }, w.key);
+        }
+    }
+    ## The link is gone: tokens are too, and nothing more is answered.
+    pub safe modifier func disconnected(): void {
+        if (not self._connected) { return; }
+        self._connected = false;
+        self._messages = [];
+        self._names.forgetTheirs();
+        for (id in self._theirTokens.keys()) { self._tokenGone(id); }
+        for (h in self._answering.keys()) {
+            let a: Answering = self._answering.get(h).unwrap();
+            if (not a.isLocal) { let gone = self._answering.remove(h); }
+        }
+        for (id in self._asked.keys()) {
+            match self._asked.get(id) {
+                Some(q) => { if (q.ends >= 1) { self._endFrom(id, false); } }
+                None => {}
+            }
+        }
+    }
+    safe modifier func _wish(id: int, mode: int, key: string): void {
+        self._send(NetworkMessage.Wish(Interest(id, mode, WANTS_KEYEXPRS | WANTS_TOKENS, Some(self._names.shortened(key)))));
+    }
+
+    # ---- declarations ----
+
+    ## From now on this key expression is a number in messages.
+    pub safe modifier func declareKeyexpr(key: string): void {
+        let k = checkKeyexpr(key);
+        if (self._names.numberOf(k) == 0) {
+            let n = self._names.give(k);
+            if (n > 0) { self._declare(DECLARE_KEYEXPR, n, Some(fullExpr(k))); }
+        }
+    }
+    pub safe modifier func subscribe(key: string): int {
+        let s = Subscription(self._fresh(), checkKeyexpr(key));
+        self._subscriptions.set(s.id, s);
+        self._matching.clear();
+        self._declare(DECLARE_SUBSCRIBER, s.id, Some(self._names.shortened(s.key)));
+        return s.id;
+    }
+    pub safe modifier func unsubscribe(id: int): void {
+        match self._subscriptions.remove(id) {
+            Some(s) => {
+                self._matching.clear();
+                self._declare(UNDECLARE_SUBSCRIBER, id, None);
+            }
+            None => {}
+        }
+    }
+    pub safe modifier func declareQueryable(key: string, complete: bool): int {
+        let a = Answerer(self._fresh(), checkKeyexpr(key), complete);
+        self._answerers.set(a.id, a);
+        self._declare(DECLARE_QUERYABLE, a.id, Some(self._names.shortened(a.key)), complete);
+        return a.id;
+    }
+    pub safe modifier func undeclareQueryable(id: int): void {
+        match self._answerers.remove(id) {
+            Some(a) => { self._declare(UNDECLARE_QUERYABLE, id, None); }
+            None => {}
+        }
+    }
+    pub safe modifier func declareToken(key: string): int {
+        let k = checkKeyexpr(key);
+        let id = self._fresh();
+        self._tokens.set(id, k);
+        self._declare(DECLARE_TOKEN, id, Some(self._names.shortened(k)));
+        return id;
+    }
+    pub safe modifier func undeclareToken(id: int): void {
+        match self._tokens.remove(id) {
+            Some(k) => { self._declare(UNDECLARE_TOKEN, id, None); }
+            None => {}
+        }
+    }
+    ## Be told of tokens that come and go; with `history`, of those that there are, too.
+    pub safe modifier func watchTokens(key: string, history: bool): int {
+        let w = TokenWatch(self._fresh(), checkKeyexpr(key), history);
+        self._watches.set(w.id, w);
+        if (history) {
+            for (id in self._theirTokens.keys()) {
+                let k: string = self._theirTokens.get(id).unwrap();
+                if (intersects(w.key, k)) { self._tellOfToken(w, id, k); }
+            }
+        }
+        self._wish(w.id, if (history) { MODE_CURRENT_FUTURE } else { MODE_FUTURE }, w.key);
+        return w.id;
+    }
+    pub safe modifier func unwatchTokens(id: int): void {
+        match self._watches.remove(id) {
+            Some(w) => { self._send(NetworkMessage.Wish(Interest(id, MODE_FINAL, 0, None))); }
+            None => {}
+        }
+    }
+
+    # ---- data ----
+
+    ## Put a value, or delete.
+    pub safe modifier func put(key: string, body: DataBody, qos: int, whom: int = EVERYONE): void {
+        if ((whom & ONLY_REMOTE) != 0) { self._send(NetworkMessage.Data(Push(self._names.shortened(key), qos, body))); }
+        if ((whom & ONLY_THIS_SESSION) != 0) { self._sampleIn(key, body, qos); }
+    }
+    safe modifier func _sampleIn(key: string, body: DataBody, qos: int): void {
+        if (self._subscriptions.length() == 0) { return; }
+        var ids: list[int] = [];
+        match self._matching.get(key) {
+            Some(known) => { ids = known; }
+            None => {
+                for (s in self._subscriptions.values()) { if (intersects(s.key, key)) { ids.push(s.id); } }
+                if (self._matching.length() >= 4096) { self._matching.clear(); }
+                self._matching.set(key, ids);
+            }
+        }
+        if (ids.length() == 0) { return; }
+        let s = Sample(key, body, qos);
+        for (id in ids) { self._deliver(Delivery.ToSubscriber(id, s)); }
+    }
+
+    # ---- queries ----
+
+    ## Ask, and get the query's number, with which its answers are delivered. `timeout` is in milliseconds.
+    pub safe modifier func ask(key: string, parameters: string, target: int, consolidation: int, value: Value?, attachment: bytes?,
+            qos: int, timeout: int, now: int, whom: int = EVERYONE): int {
+        let k = checkKeyexpr(key);
+        var how = consolidation;
+        if (how == CONSOLIDATION_AUTO) {
+            how = match parameter(parameters, "_time") { Some(t) => CONSOLIDATION_NONE, None => CONSOLIDATION_LATEST };
+        }
+        let id = self._fresh();
+        let remote = (whom & ONLY_REMOTE) != 0 and self._connected;
+        let local = (whom & ONLY_THIS_SESSION) != 0;
+        # (one more end, which comes when all is on its way, so that the query does not end before)
+        let q = Asked(id, k, acceptsAnyKey(parameters), how, now + timeout, false,
+            (if (remote) { 1 } else { 0 }) + (if (local) { 1 } else { 0 }) + 1);
+        self._asked.set(id, q);
+        let body = QueryBody(how, parameters, value, attachment, None);
+        if (remote) {
+            self._send(NetworkMessage.Query(Request(id, self._names.shortened(k), qos, target, 0, timeout, body)));
+        }
+        if (local) { self._questionIn(id, true, k, target, qos, body); }
+        self._endFrom(id, false);
+        return id;
+    }
+    ## Ask which tokens there are.
+    pub safe modifier func askTokens(key: string, timeout: int, now: int): int {
+        let k = checkKeyexpr(key);
+        let id = self._fresh();
+        let q = Asked(id, k, true, CONSOLIDATION_NONE, now + timeout, true, 1);
+        self._asked.set(id, q);
+        if (self._connected) { self._wish(id, MODE_CURRENT, k); } else { self._endFrom(id, false); }
+        return id;
+    }
+    ## No more answers are wanted.
+    pub safe modifier func forgetQuery(id: int): void { let gone = self._asked.remove(id); }
+
+    ## Time has passed: queries may have waited for long enough.
+    pub safe modifier func tick(now: int): void {
+        for (q in self._asked.values()) {
+            if (now >= q.deadline) {
+                self._deliver(Delivery.ToQuery(q.id, Reply(None, Some(Value(Encoding.parse("zenoh/string"), b"Timeout")), None)));
+                self._endFrom(q.id, true);
+            }
+        }
+    }
+
+    # One of the sides that answer is done, or all are.
+    safe modifier func _endFrom(id: int, all: bool): void {
+        match self._asked.get(id) {
+            Some(q) => {
+                if (q.ended() or all) {
+                    let gone = self._asked.remove(id);
+                    if (q.consolidation == CONSOLIDATION_LATEST) {
+                        for (r in q.latest.values()) { self._deliver(Delivery.ToQuery(id, r)); }
+                    }
+                    self._deliver(Delivery.QueryEnd(id));
+                }
+            }
+            None => {}
+        }
+    }
+    safe modifier func _answerIn(id: int, key: string, body: ReplyBody, qos: int, replier: ZenohId?): void {
+        match self._asked.get(id) {
+            Some(q) => {
+                match body {
+                    ReplyBody.Failure(v, exts) => { self._deliver(Delivery.ToQuery(id, Reply(None, Some(v), replier))); }
+                    ReplyBody.Sample(how, exts, d) => {
+                        if (not q.anyKey and not intersects(q.key, key)) { return; }
+                        let r = Reply(Some(Sample(key, d, qos)), None, replier);
+                        if (q.consolidation != CONSOLIDATION_NONE) {
+                            match q.latest.get(key) {
+                                Some(old) => {
+                                    let before: Sample = old.sample!;
+                                    if (not notBefore(d.timestamp, before.body.timestamp)) { return; }
+                                }
+                                None => {}
+                            }
+                            q.latest.set(key, r);
+                        }
+                        if (q.consolidation != CONSOLIDATION_LATEST) { self._deliver(Delivery.ToQuery(id, r)); }
+                    }
+                }
+            }
+            # (it timed out, or its answers are no longer wanted)
+            None => {}
+        }
+    }
+
+    # A query for this session's queryables, from the network or from the session itself.
+    safe modifier func _questionIn(request: int, isLocal: bool, key: string, target: int, qos: int, body: QueryBody): void {
+        var to: list[int] = [];
+        for (a in self._answerers.values()) {
+            if ((a.complete or target != TARGET_ALL_COMPLETE) and intersects(a.key, key)) { to.push(a.id); }
+        }
+        if (to.length() == 0) {
+            self._questionDone(request, isLocal, qos);
+            return;
+        }
+        let left = Remaining(to.length());
+        let anyKey = acceptsAnyKey(body.parameters);
+        for (entity in to) {
+            let handle = self._fresh();
+            self._answering.set(handle, Answering(request, isLocal, key, anyKey, qos, entity, left));
+            let q = Question(handle, key, body.parameters, body.value, body.attachment, body.source);
+            self._deliver(Delivery.ToQueryable(entity, q));
+        }
+    }
+    safe modifier func _questionDone(request: int, isLocal: bool, qos: int): void {
+        if (isLocal) {
+            self._endFrom(request, false);
+        } else {
+            self._send(NetworkMessage.AnswersEnd(ResponseFinal(request, qos)));
+        }
+    }
+    ## Answer a question that a queryable got. After `finish`, or when the connection it came by is gone, this does nothing.
+    pub safe modifier func answer(handle: int, key: string, body: DataBody): void {
+        match self._answering.get(handle) {
+            Some(a) => {
+                let k = checkKeyexpr(key);
+                if (not a.anyKey and not intersects(a.key, k)) {
+                    throw ZenohError(E_ZENOH_ARGUMENT, "an answer for '" + k + "' to a query for '" + a.key + "'");
+                }
+                self._answerOut(a, k, ReplyBody.Sample(CONSOLIDATION_AUTO, [], body));
+            }
+            None => {}
+        }
+    }
+    pub safe modifier func fail(handle: int, v: Value): void {
+        match self._answering.get(handle) {
+            Some(a) => { self._answerOut(a, "", ReplyBody.Failure(v, [])); }
+            None => {}
+        }
+    }
+    safe modifier func _answerOut(a: Answering, key: string, body: ReplyBody): void {
+        if (a.isLocal) {
+            self._answerIn(a.request, key, body, a.qos, Some(self.id));
+            return;
+        }
+        let x = if (key == "") { fullExpr("") } else { self._names.shortened(key) };
+        self._send(NetworkMessage.Answer(Response(a.request, x, a.qos, Some(self.id), a.entity, body)));
+    }
+    ## There are no more answers from the queryable that got this question.
+    pub safe modifier func finish(handle: int): void {
+        match self._answering.remove(handle) {
+            Some(a) => {
+                let left = a.left;
+                if (left.less() == 0) { self._questionDone(a.request, a.isLocal, a.qos); }
+            }
+            None => {}
+        }
+    }
+
+    # ---- messages that came in ----
+
+    ## An exception means that the other side does not keep to the protocol.
+    pub safe modifier func messageIn(m: NetworkMessage): void {
+        match m {
+            NetworkMessage.Data(p) => { self._sampleIn(self._names.spelledOut(p.key), p.body, p.qos); }
+            NetworkMessage.Query(q) => {
+                self._questionIn(q.id, false, self._names.spelledOut(q.key), q.target, q.qos, q.body);
+            }
+            NetworkMessage.Answer(a) => {
+                let isError = match a.body { ReplyBody.Failure(v, exts) => true, _ => false };
+                let key = if (isError) { "" } else { self._names.spelledOut(a.key) };
+                self._answerIn(a.request, key, a.body, a.qos, a.responder);
+            }
+            NetworkMessage.AnswersEnd(e) => { self._endFrom(e.request, false); }
+            NetworkMessage.Declaration(d) => { self._declarationIn(d); }
+            NetworkMessage.Wish(i) => {}
+            NetworkMessage.Admin => {}
+        }
+    }
+    safe modifier func _declarationIn(d: Declare): void {
+        if (d.kind == DECLARE_KEYEXPR) {
+            self._names.learn(d.id, self._names.spelledOut(d.key!));
+        } else if (d.kind == UNDECLARE_KEYEXPR) {
+            self._names.unlearn(d.id);
+        } else if (d.kind == DECLARE_TOKEN) {
+            self._tokenIn(d.interest, d.id, self._names.spelledOut(d.key!));
+        } else if (d.kind == UNDECLARE_TOKEN) {
+            self._tokenGone(d.id);
+        } else if (d.kind == DECLARE_FINAL) {
+            match self._asked.get(d.interest) {
+                Some(q) => { if (q.isLiveliness) { self._endFrom(d.interest, false); } }
+                None => {}
+            }
+        }
+        # (declarations of subscribers and queryables come only to who wishes for them)
+    }
+    safe modifier func _tokenIn(interest: int, id: int, key: string): void {
+        if (interest >= 0) {
+            match self._asked.get(interest) {
+                Some(q) => {
+                    let r = Reply(Some(Sample(key, tokenBody(false), QOS_DEFAULT)), None, None);
+                    self._deliver(Delivery.ToQuery(interest, r));
+                    return;
+                }
+                None => {}
+            }
+        }
+        self._theirTokens.set(id, key);
+        for (w in self._watches.values()) {
+            # (a token that was there before goes only to who asked for those)
+            if ((interest < 0 or (w.id == interest and w.history)) and intersects(w.key, key)) { self._tellOfToken(w, id, key); }
+        }
+    }
+    safe modifier func _tellOfToken(w: TokenWatch, id: int, key: string): void {
+        let watch = w;
+        if (not watch.tell(id)) { return; }
+        self._deliver(Delivery.ToSubscriber(w.id, Sample(key, tokenBody(false), QOS_DEFAULT)));
+    }
+    safe modifier func _tokenGone(id: int): void {
+        match self._theirTokens.remove(id) {
+            Some(key) => {
+                for (w in self._watches.values()) {
+                    if (intersects(w.key, key)) {
+                        w.untell(id);
+                        self._deliver(Delivery.ToSubscriber(w.id, Sample(key, tokenBody(true), QOS_DEFAULT)));
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+func tokenBody(isDelete: bool): DataBody { return DataBody(isDelete, None, Encoding(0), b"", None, None); }

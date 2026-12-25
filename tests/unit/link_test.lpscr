@@ -1,0 +1,156 @@
+@mode(host.scripted)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+
+# Two links joined to each other, without a network.
+
+from debug.assert import (expect, expectEq);
+from io.buffer import (Buffer, BufferView);
+from system.text import (fromHex, toHex);
+from zenoh.protocol.body import (DataBody);
+from zenoh.protocol.core import (CLIENT, Encoding, PRIORITY_CONTROL, PRIORITY_BACKGROUND, QOS_BLOCK, ROUTER, ZenohId, fullExpr);
+from zenoh.protocol.network import (NetworkMessage, Push);
+from zenoh.transport.link import (Link, LinkConfig, LinkEvent, comesAfter);
+
+func put(key: string, payload: bytes, qos: int): NetworkMessage {
+    return NetworkMessage.Data(Push(fullExpr(key), qos, DataBody(false, None, Encoding(0), payload, None, None)));
+}
+
+# Carry what `a` has to `b`, `step` bytes at a time.
+safe func carry(edits a: Link, edits b: Link, now: int, step: int = 100000): int {
+    let out = Buffer.allocate(300000);
+    var n = 0;
+    while (a.nextOutput(out, now)) {
+        while (out.length() > 0) {
+            let room = b.room();
+            var size = if (out.length() < step) { out.length() } else { step };
+            if (size > room._freeLength()) { size = room._freeLength(); }
+            room.append(out.view(0, size));
+            out.discard(size);
+            n = n + size;
+            b.received(now);
+        }
+    }
+    return n;
+}
+func described(events: list[LinkEvent]): string {
+    var out: list[string] = [];
+    for (e in events) {
+        match e {
+            LinkEvent.Up(id, role) => { out.push("up " + id.text() + " " + role.to_string()); }
+            LinkEvent.Message(m) => {
+                match m {
+                    NetworkMessage.Data(p) => { out.push(p.key.suffix + "=" + p.body.payload.length().to_string()); }
+                    _ => { out.push("?"); }
+                }
+            }
+            LinkEvent.Down(why) => { out.push("down: " + why); }
+        }
+    }
+    return out.join(", ");
+}
+
+func filled(n: int): bytes {
+    var ints: list[int] = [];
+    for (var i = 0; i < n; i = i + 1) { ints.push(i % 251); }
+    return bytesFromInts(ints);
+}
+
+class Pair {
+    pub let a: Link;
+    pub let b: Link;
+    pub func constructor(batch: int = 65535, max: int = 100000000) {
+        self.a = Link(LinkConfig(ZenohId.parse("a1"), CLIENT, 10000, batch), true, 0);
+        self.b = Link(LinkConfig(ZenohId.parse("b2"), ROUTER, 8000, 65535, max), false, 0);
+    }
+    pub safe func open(step: int = 100000) {
+        let one = carry(edits: self.a, edits: self.b, 0, step);
+        let two = carry(edits: self.b, edits: self.a, 0, step);
+        let three = carry(edits: self.a, edits: self.b, 0, step);
+        let four = carry(edits: self.b, edits: self.a, 0, step);
+    }
+}
+
+safe func test_handshake() {
+    for (step in [1, 7, 100000]) {
+        let p = Pair();
+        p.open(step);
+        expectEq(described(p.a.takeEvents()), "up b2 0", "a");
+        expectEq(described(p.b.takeEvents()), "up a1 2", "b");
+        expect(p.a.hasPriorities() and p.b.hasPriorities(), "priorities");
+    }
+}
+
+safe func test_messages_in_batches_and_by_priority() {
+    let p = Pair();
+    p.open();
+    let none = p.b.takeEvents();
+    for (var i = 0; i < 3; i = i + 1) { p.a.send(put("low" + i.to_string(), b"x", PRIORITY_BACKGROUND)); }
+    p.a.send(put("high", b"xy", PRIORITY_CONTROL));
+    p.a.send(put("lossy", b"", PRIORITY_CONTROL), false);
+    let size = carry(edits: p.a, edits: p.b, 0);
+    expectEq(described(p.b.takeEvents()), "high=2, lossy=0, low0=1, low1=1, low2=1", "order");
+}
+
+safe func test_fragments() {
+    for (batch in [128, 1000, 65535]) {
+        let p = Pair(batch);
+        p.open();
+        let none = p.b.takeEvents();
+        let large = filled(200000);
+        p.a.send(put("before", b"1", QOS_BLOCK | 5));
+        p.a.send(put("large", large, QOS_BLOCK | 5));
+        p.a.send(put("after", b"1", QOS_BLOCK | 5));
+        let size = carry(edits: p.a, edits: p.b, 0);
+        expectEq(described(p.b.takeEvents()), "before=1, large=200000, after=1", "batches of " + batch.to_string());
+    }
+}
+
+safe func test_a_message_that_is_too_large_is_lost_alone() {
+    let p = Pair(1000, 5000);
+    p.open();
+    let none = p.b.takeEvents();
+    p.a.send(put("large", filled(20000), 5));
+    p.a.send(put("after", b"1", 5));
+    let size = carry(edits: p.a, edits: p.b, 0);
+    expectEq(described(p.b.takeEvents()), "after=1", "what is left");
+}
+
+safe func test_signs_of_life() {
+    let p = Pair();
+    p.open();
+    let n1 = p.a.takeEvents();
+    let n2 = p.b.takeEvents();
+    p.a.tick(2000);
+    expectEq(carry(edits: p.a, edits: p.b, 2000), 0, "not yet");
+    p.a.tick(2500);
+    expectEq(carry(edits: p.a, edits: p.b, 2500), 3, "one byte and its length");
+    p.b.tick(12500);
+    expect(p.b.isUp(), "heard at 2500");
+    p.b.tick(12501);
+    expectEq(described(p.b.takeEvents()), "down: the other side has been silent for 10000 ms", "b");
+    let bye = carry(edits: p.b, edits: p.a, 12501);
+    expectEq(described(p.a.takeEvents()), "down: closed by the other side: expired", "a");
+}
+
+safe func test_close_and_nonsense() {
+    let p = Pair();
+    p.open();
+    let n1 = p.a.takeEvents();
+    p.b.close();
+    let bye = carry(edits: p.b, edits: p.a, 1);
+    expectEq(described(p.a.takeEvents()), "down: closed by the other side: generic", "a");
+    # an HTTP request
+    let l = Link(LinkConfig(ZenohId.parse("b2"), ROUTER), false, 0);
+    l.room().append(BufferView.of(b"\x05\x00GET / HTTP/1.1\r\n\r\n"));
+    l.received(0);
+    expect(l.isDown(), "refused");
+}
+
+func test_sequence_numbers() {
+    expect(comesAfter(5, 6, 0x7F), "next");
+    expect(comesAfter(0x7F, 0, 0x7F), "around");
+    expect(not comesAfter(5, 5, 0x7F), "the same");
+    expect(not comesAfter(6, 5, 0x7F), "before");
+    expect(comesAfter(0, 63, 0x7F), "half");
+    expect(not comesAfter(0, 64, 0x7F), "more than half");
+}

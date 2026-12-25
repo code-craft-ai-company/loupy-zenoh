@@ -1,0 +1,167 @@
+@mode(host.dual)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+# Ports: io/zenoh-transport/src/common/batch.rs (partial)
+# Ports: io/zenoh-transport/src/common/pipeline.rs (partial)
+
+# What a link has to send: network messages put together into batches, one line of batches for each priority.
+
+from zenoh.protocol.core import (PRIORITY_DATA, QOS_BLOCK);
+from zenoh.protocol.network import (NetworkMessage, qosOfMessage, writeNetwork);
+from zenoh.protocol.transport import (Fragment, FrameHead, TransportMessage, writeFrameHead, writeTransport);
+from zenoh.protocol.wire import (WireWriter);
+
+## The most bytes that a frame's or a fragment's head takes: header, number, extension.
+const HEAD_ROOM: int = 16;
+
+## Batches that are ready, the oldest first.
+class Line {
+    var _ready: list[WireWriter];
+    var _from: int;
+    # The batch that is being filled, and the frame in it that further messages can go into (1 reliable, 0 not, -1 none).
+    var _open: WireWriter?;
+    var _frame: int;
+    var _bytes: int;
+    # The next number of the reliable messages, and of the others.
+    var _next: list[int];
+
+    func constructor(first: int) {
+        self._ready = [];
+        self._from = 0;
+        self._open = None;
+        self._frame = 0 - 1;
+        self._bytes = 0;
+        self._next = [first, first];
+    }
+    func bytes(): int { return self._bytes; }
+
+    safe modifier func number(reliable: bool, mask: int): int {
+        let at = if (reliable) { 0 } else { 1 };
+        let n = self._next[at];
+        self._next[at] = (n + 1) & mask;
+        return n;
+    }
+    safe modifier func closeBatch(): void {
+        match self._open {
+            Some(w) => { self._ready.push(w); }
+            None => {}
+        }
+        self._open = None;
+        self._frame = 0 - 1;
+    }
+    safe modifier func openBatch(w: WireWriter): void {
+        self._open = Some(w);
+        self._frame = 0 - 1;
+    }
+    func opened(): WireWriter? { return self._open; }
+    func frame(): int { return self._frame; }
+    safe modifier func setFrame(f: int): void { self._frame = f; }
+    safe modifier func count(n: int): void { self._bytes = self._bytes + n; }
+
+    safe modifier func take(): WireWriter? {
+        if (self._from >= self._ready.length()) {
+            self._ready = [];
+            self._from = 0;
+            self.closeBatch();
+            if (self._ready.length() == 0) { return None; }
+        }
+        let w: WireWriter = self._ready[self._from];
+        self._from = self._from + 1;
+        self._bytes = self._bytes - w.length();
+        # (what is sent is let go from time to time, not only when the line is empty)
+        if (self._from >= 64) {
+            self._ready = self._ready.slice(self._from, self._ready.length());
+            self._from = 0;
+        }
+        return Some(w);
+    }
+}
+
+pub class Outbox {
+    let _batch: int;
+    let _mask: int;
+    # With priorities agreed on, a line for each; else one.
+    let _priorities: bool;
+    let _lines: list[Line];
+    let _scratch: WireWriter;
+
+    pub func constructor(batch: int, mask: int, priorities: bool, first: int) {
+        self._batch = batch;
+        self._mask = mask;
+        self._priorities = priorities;
+        var lines: list[Line] = [];
+        for (var i = 0; i < (if (priorities) { 8 } else { 1 }); i = i + 1) { lines.push(Line(first)); }
+        self._lines = lines;
+        self._scratch = WireWriter(1024);
+    }
+
+    func _line(priority: int): Line { return if (self._priorities) { self._lines[priority & 7] } else { self._lines[0] }; }
+
+    ## The bytes that wait to be sent with this priority.
+    pub func waiting(priority: int): int { return self._line(priority).bytes(); }
+    pub func isEmpty(): bool {
+        for (l in self._lines) { if (l.bytes() > 0) { return false; } }
+        return true;
+    }
+
+    ## Put a message in line. Messages that may be dropped on the way are sent as such, the others as reliable.
+    pub safe func push(m: NetworkMessage, reliable: bool): void {
+        let priority = if (self._priorities) { qosOfMessage(m) & 7 } else { PRIORITY_DATA };
+        let line = self._line(priority);
+        let body = self._scratch;
+        body.reset();
+        writeNetwork(edits: body, m);
+        let size = body.length();
+        if (size + HEAD_ROOM > self._batch) {
+            self._fragments(edits: line, priority, reliable, body);
+            return;
+        }
+        let kind = if (reliable) { 1 } else { 0 };
+        var fits = false;
+        match line.opened() {
+            Some(w) => { fits = w.length() + size + (if (line.frame() == kind) { 0 } else { HEAD_ROOM }) <= self._batch; }
+            None => {}
+        }
+        if (not fits) {
+            line.closeBatch();
+            line.openBatch(WireWriter(if (size + HEAD_ROOM > 1024) { size + HEAD_ROOM } else { 1024 }));
+        }
+        let w: WireWriter = line.opened()!;
+        let before = w.length();
+        if (line.frame() != kind) {
+            let head = FrameHead(reliable, line.number(reliable, self._mask), priority);
+            writeFrameHead(edits: w, head);
+            line.setFrame(kind);
+        }
+        w.view_(body.view());
+        line.count(w.length() - before);
+    }
+
+    # A message that is too large for a batch, in parts that take a batch each.
+    safe func _fragments(edits line: Line, priority: int, reliable: bool, body: WireWriter): void {
+        line.closeBatch();
+        let all = body.toBytes();
+        let room = self._batch - HEAD_ROOM - 4;
+        var at = 0;
+        while (at < all.length()) {
+            let end = if (at + room < all.length()) { at + room } else { all.length() };
+            let part = all.slice(at, end);
+            let number = line.number(reliable, self._mask);
+            let f = Fragment(reliable, end < all.length(), number, priority, at == 0, false, part);
+            let w = WireWriter(part.length() + HEAD_ROOM + 4);
+            writeTransport(edits: w, TransportMessage.Part(f));
+            line.count(w.length());
+            line.openBatch(w);
+            line.closeBatch();
+            at = end;
+        }
+    }
+
+    ## The next batch to send, of the highest priority that has one.
+    pub safe func take(): WireWriter? {
+        for (l in self._lines) {
+            if (l.bytes() > 0) { return l.take(); }
+        }
+        return None;
+    }
+}
