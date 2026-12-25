@@ -20,6 +20,9 @@ pub const EXT_Z64: int = 32;
 pub const EXT_ZBUF: int = 64;
 pub const EXT_M: int = 16;
 
+## A payload without a byte in it.
+pub let NOTHING: BufferView = BufferView.of(b"");
+
 # Every byte value as a view of one byte: `io.buffer` appends views and text, not numbers.
 func oneByteViews(): list[BufferView] {
     var ints: list[int] = [];
@@ -55,6 +58,8 @@ pub class WireWriter {
     pub func view(): BufferView { return self._buf.filled(); }
     pub func toBytes(): bytes { return self._buf.filled().toBytes(); }
     pub safe modifier func reset(): void {
+        # (what one very large message took is not kept)
+        if (self._buf.capacity() > 262144) { self._buf = Buffer.allocate(1024); }
         let b = self._buf;
         b.clear();
     }
@@ -101,6 +106,10 @@ pub class WireWriter {
         b.append(v);
     }
     ## The length, then the bytes.
+    pub safe modifier func sizedView(v: BufferView): void {
+        self.zint(v.length());
+        self.view_(v);
+    }
     pub safe modifier func sized(data: bytes): void {
         self.zint(data.length());
         self.raw(data);
@@ -167,11 +176,12 @@ pub func unknownExts(exts: list[WireExt], known: list[int], what: string): list[
 
 ## Takes messages apart. Reading past the end is E_ZENOH_PROTOCOL.
 pub class WireReader {
-    let _data: bytes;
+    let _data: BufferView;
     var _at: int;
     let _end: int;
 
-    pub func constructor(data: bytes) {
+    ## What is read must stay as it is for as long as anything that was taken from it by `part` is used.
+    pub func constructor(data: BufferView) {
         self._data = data;
         self._at = 0;
         self._end = data.length();
@@ -183,11 +193,11 @@ pub class WireReader {
     ## The next byte, which stays unread; -1 at the end.
     pub func peek(): int {
         if (self._at >= self._end) { return -1; }
-        return self._data[self._at];
+        return self._data.byteAt(self._at);
     }
     pub safe modifier func u8(): int {
         if (self._at >= self._end) { throw ZenohError(E_ZENOH_PROTOCOL, "a message ends before its last field"); }
-        let b = self._data[self._at];
+        let b = self._data.byteAt(self._at);
         self._at = self._at + 1;
         return b;
     }
@@ -214,7 +224,8 @@ pub class WireReader {
         if (n < 0 or n > max) { throw ZenohError(E_ZENOH_PROTOCOL, "the number " + n.to_string() + " is out of range"); }
         return n;
     }
-    pub safe modifier func raw(count: int): bytes {
+    ## The next bytes, which are not copied.
+    pub safe modifier func part(count: int): BufferView {
         if (count < 0 or count > self.remaining()) {
             throw ZenohError(E_ZENOH_PROTOCOL, "a message ends before its last field");
         }
@@ -222,12 +233,15 @@ pub class WireReader {
         self._at = from_ + count;
         return self._data.slice(from_, from_ + count);
     }
-    pub safe modifier func rest(): bytes { return self.raw(self.remaining()); }
-    pub safe modifier func sized(): bytes { return self.raw(self.zint()); }
+    pub safe modifier func raw(count: int): bytes { return self.part(count).toBytes(); }
+    pub safe modifier func rest(): BufferView { return self.part(self.remaining()); }
+    pub safe modifier func sized(): bytes { return self.sizedPart().toBytes(); }
+    ## A length, and so many bytes, which are not copied.
+    pub safe modifier func sizedPart(): BufferView { return self.part(self.zint()); }
     pub safe modifier func text(): string {
-        let data = self.sized();
+        let data = self.sizedPart();
         try {
-            return data.decode();
+            return data.toText();
         } catch (Exception as e) {
             throw ZenohError(E_ZENOH_PROTOCOL, "a text is not UTF-8");
         }

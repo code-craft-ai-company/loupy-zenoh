@@ -16,6 +16,7 @@
 
 # The messages that go from node to node: data, queries and their answers, declarations, interests.
 
+from io.buffer import (BufferView);
 from system.text import (toBytes);
 from zenoh.error import (ZenohError, E_ZENOH_PROTOCOL);
 from zenoh.protocol.body import (DataBody, QueryBody, ReplyBody, readData, readQuery, readReply, writeData, writeQuery,
@@ -268,11 +269,11 @@ safe func readDeclare(edits r: WireReader, header: int): Declare {
         var key: WireExpr? = None;
         match extWith(exts, UNDECLARED_KEY) {
             Some(x) => {
-                var b = WireReader(x.data);
+                var b = WireReader(BufferView.of(x.data));
                 let flags = b.u8();
                 let scope = b.bounded(0xFFFF);
                 var suffix = "";
-                if ((flags & 1) != 0) { suffix = textIn(b.rest()); }
+                if ((flags & 1) != 0) { suffix = textIn(b.rest().toBytes()); }
                 key = Some(WireExpr(scope, suffix, (flags & 2) != 0));
             }
             None => {}
@@ -393,7 +394,7 @@ pub safe func readNetwork(edits r: WireReader): NetworkMessage {
         var entity = 0;
         match extWith(exts, RESPONDER) {
             Some(x) => {
-                var b = WireReader(x.data);
+                var b = WireReader(BufferView.of(x.data));
                 let size = (b.u8() >> 4) + 1;
                 responder = Some(ZenohId(b.raw(size)));
                 entity = b.bounded(0xFFFFFFFF);

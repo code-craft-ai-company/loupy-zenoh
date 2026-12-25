@@ -16,6 +16,7 @@
 #         spawn work(session);     # which ends with `await session.close()`
 #     }
 
+from io.buffer import (BufferView);
 from core.time import (Duration, sleep);
 from zenoh.error import (ZenohError, E_ZENOH_ARGUMENT, E_ZENOH_CLOSED, E_ZENOH_CONNECT);
 from zenoh.keyexpr import (checkKeyexpr);
@@ -26,6 +27,7 @@ from zenoh.parameters import (Selector);
 from zenoh.protocol.body import (CONSOLIDATION_AUTO, DataBody, Value);
 from zenoh.protocol.core import (CLIENT, Encoding, Qos, Timestamp, ZenohId, qosBits);
 from zenoh.protocol.network import (NetworkMessage, TARGET_BEST_MATCHING);
+from zenoh.protocol.wire import (NOTHING);
 from zenoh.protocol.transport import (CLOSE_GENERIC, CLOSE_INVALID);
 from zenoh.session.core import (EVERYONE, SessionCore);
 from zenoh.session.types import (Delivery, Question, Reply, Sample);
@@ -154,10 +156,10 @@ pub class Session {
 
     ## Put a value for a key. A message whose quality of service is to block waits while too much is under way already.
     pub async func put(key: string, payload: bytes, options: PutOptions = PutOptions()): Task[void] {
-        await self._data(checkKeyexpr(key), DataBody(false, options.timestamp, options.encoding, payload, options.attachment, None), options);
+        await self._data(checkKeyexpr(key), DataBody(false, options.timestamp, options.encoding, BufferView.of(payload), options.attachment, None), options);
     }
     pub async func delete(key: string, options: PutOptions = PutOptions()): Task[void] {
-        await self._data(checkKeyexpr(key), DataBody(true, options.timestamp, Encoding(0), b"", options.attachment, None), options);
+        await self._data(checkKeyexpr(key), DataBody(true, options.timestamp, Encoding(0), NOTHING, options.attachment, None), options);
     }
     ## (`key` was checked.)
     pub async func _data(key: string, body: DataBody, options: PutOptions): Task[void] {
@@ -481,11 +483,11 @@ pub class Publisher {
     }
     pub async func put(payload: bytes): Task[void] {
         let o = self._options;
-        await self._session._data(self.key, DataBody(false, o.timestamp, o.encoding, payload, o.attachment, None), o);
+        await self._session._data(self.key, DataBody(false, o.timestamp, o.encoding, BufferView.of(payload), o.attachment, None), o);
     }
     pub async func delete(): Task[void] {
         let o = self._options;
-        await self._session._data(self.key, DataBody(true, o.timestamp, Encoding(0), b"", o.attachment, None), o);
+        await self._session._data(self.key, DataBody(true, o.timestamp, Encoding(0), NOTHING, o.attachment, None), o);
     }
 }
 
@@ -546,16 +548,16 @@ pub class Query {
     pub func parameters(): string { return self.question.parameters; }
     ## Answer with a value for a key, which must match the query's.
     pub async func reply(key: string, payload: bytes, options: PutOptions = PutOptions()): Task[void] {
-        let d = DataBody(false, options.timestamp, options.encoding, payload, options.attachment, None);
+        let d = DataBody(false, options.timestamp, options.encoding, BufferView.of(payload), options.attachment, None);
         await self._session._answer(self.question.handle, key, d);
     }
     ## Answer that a key is deleted.
     pub async func replyDelete(key: string, options: PutOptions = PutOptions()): Task[void] {
-        let d = DataBody(true, options.timestamp, Encoding(0), b"", options.attachment, None);
+        let d = DataBody(true, options.timestamp, Encoding(0), NOTHING, options.attachment, None);
         await self._session._answer(self.question.handle, key, d);
     }
     pub safe func replyError(payload: bytes, encoding: Encoding = Encoding(0)): void {
-        self._session._fail(self.question.handle, Value(encoding, payload));
+        self._session._fail(self.question.handle, Value(encoding, BufferView.of(payload)));
     }
     ## There are no more answers. Until this is said who asked waits, up to its timeout.
     pub safe func finish(): void { self._session._finish(self.question.handle); }

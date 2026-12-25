@@ -21,9 +21,10 @@ pub class Sample {
         self.qosBits = qosBits;
     }
     pub func isDelete(): bool { return self.body.isDelete; }
-    pub func payload(): bytes { return self.body.payload; }
+    ## The payload: a copy. `body.payload` is it without one.
+    pub func payload(): bytes { return self.body.payload.toBytes(); }
     ## The payload as UTF-8 text; an exception if it is not that.
-    pub func text(): string { return self.body.payload.decode(); }
+    pub func text(): string { return self.body.payload.toText(); }
     pub func encoding(): Encoding { return self.body.encoding; }
     pub func timestamp(): Timestamp? { return self.body.timestamp; }
     pub func attachment(): bytes? { return self.body.attachment; }

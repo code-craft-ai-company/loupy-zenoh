@@ -3,6 +3,7 @@
 
 # What a router tells whom, without a network.
 
+from io.buffer import (BufferView);
 from debug.assert import (expect, expectEq);
 from system.text import (toBytes);
 from zenoh.protocol.body import (DataBody, QueryBody, ReplyBody, Value);
@@ -42,7 +43,7 @@ safe func withFaces(n: int): RouterTables {
 func declare(kind: int, id: int, key: string, complete: bool = false): NetworkMessage {
     return NetworkMessage.Declaration(Declare(-1, kind, id, if (key == "") { None } else { Some(fullExpr(key)) }, complete));
 }
-func put(key: string): NetworkMessage { return NetworkMessage.Data(Push(fullExpr(key), 5, DataBody(false, None, Encoding(0), b"x", None, None))); }
+func put(key: string): NetworkMessage { return NetworkMessage.Data(Push(fullExpr(key), 5, DataBody(false, None, Encoding(0), BufferView.of(b"x"), None, None))); }
 func wish(id: int, mode: int, wants: int, key: string): NetworkMessage {
     return NetworkMessage.Wish(Interest(id, mode, wants, if (key == "") { None } else { Some(fullExpr(key)) }));
 }
@@ -50,7 +51,7 @@ func ask(id: int, key: string, target: int, timeout: int = 0): NetworkMessage {
     return NetworkMessage.Query(Request(id, fullExpr(key), 5, target, 0, timeout, QueryBody(0, "", None, None, None)));
 }
 func answer(id: int, key: string): NetworkMessage {
-    let d = DataBody(false, None, Encoding(0), b"v", None, None);
+    let d = DataBody(false, None, Encoding(0), BufferView.of(b"v"), None, None);
     return NetworkMessage.Answer(Response(id, fullExpr(key), 5, None, 0, ReplyBody.Sample(0, [], d)));
 }
 func end(id: int): NetworkMessage { return NetworkMessage.AnswersEnd(ResponseFinal(id, 5)); }
@@ -69,7 +70,7 @@ safe func test_samples_go_once_to_each_face_that_wants_them() {
     t.messageIn(3, put("a/c"));
     expectEq(out(edits: t), "1:put a/c", "taken back");
     t.messageIn(3, NetworkMessage.Declaration(Declare(-1, DECLARE_KEYEXPR, 5, Some(fullExpr("a")))));
-    t.messageIn(3, NetworkMessage.Data(Push(WireExpr(5, "/b", true), 5, DataBody(true, None, Encoding(0), b"", None, None))));
+    t.messageIn(3, NetworkMessage.Data(Push(WireExpr(5, "/b", true), 5, DataBody(true, None, Encoding(0), BufferView.of(b""), None, None))));
     expectEq(out(edits: t), "2:put a/b, 1:put a/b", "by number");
     t.removeFace(1);
     t.messageIn(3, put("a/c"));

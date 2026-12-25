@@ -16,10 +16,11 @@
 
 # What pushes, requests and responses carry: values that are put or deleted, queries, and answers.
 
+from io.buffer import (BufferView);
 from zenoh.error import (ZenohError, E_ZENOH_PROTOCOL);
 from zenoh.protocol.core import (Encoding, Timestamp, ZenohId, readEncoding, readTimestamp, writeEncoding, writeIdWith,
     writeTimestamp);
-from zenoh.protocol.wire import (WireExt, WireReader, WireWriter, extWith, moreFlag, unknownExts, zbufExt);
+from zenoh.protocol.wire import (NOTHING, WireExt, WireReader, WireWriter, extWith, moreFlag, unknownExts, zbufExt);
 
 const PUT: int = 1;
 const DEL: int = 2;
@@ -60,7 +61,7 @@ safe func sourceExt(s: SourceInfo): WireExt {
 safe func sourceIn(exts: list[WireExt]): SourceInfo? {
     match extWith(exts, SOURCE) {
         Some(x) => {
-            var r = WireReader(x.data);
+            var r = WireReader(BufferView.of(x.data));
             let id = ZenohId(r.raw((r.u8() >> 4) + 1));
             let entity = r.zint();
             let number = r.zint();
@@ -81,12 +82,12 @@ pub class DataBody {
     pub let isDelete: bool;
     pub let timestamp: Timestamp?;
     pub let encoding: Encoding;
-    pub let payload: bytes;
+    pub let payload: BufferView;
     pub let attachment: bytes?;
     pub let source: SourceInfo?;
     ## Extensions that are only passed on.
     pub let others: list[WireExt];
-    pub func constructor(isDelete: bool, timestamp: Timestamp?, encoding: Encoding, payload: bytes, attachment: bytes?,
+    pub func constructor(isDelete: bool, timestamp: Timestamp?, encoding: Encoding, payload: BufferView, attachment: bytes?,
             source: SourceInfo?, others: list[WireExt] = []) {
         self.isDelete = isDelete;
         self.timestamp = timestamp;
@@ -126,7 +127,7 @@ pub safe func writeData(edits w: WireWriter, d: DataBody): void {
     }
     if (coded) { writeEncoding(edits: w, d.encoding); }
     w.exts(exts);
-    if (not d.isDelete) { w.sized(d.payload); }
+    if (not d.isDelete) { w.sizedView(d.payload); }
 }
 pub safe func readData(edits r: WireReader): DataBody {
     let header = r.u8();
@@ -141,15 +142,15 @@ pub safe func readData(edits r: WireReader): DataBody {
     let attachment = if (isDelete) { DEL_ATTACHMENT } else { PUT_ATTACHMENT };
     # (that a payload is in shared memory is a mandatory extension, which is refused here as it was not negotiated)
     let others = unknownExts(exts, [SOURCE, attachment], "a sample");
-    let payload = if (isDelete) { b"" } else { r.sized() };
+    let payload = if (isDelete) { NOTHING } else { r.sizedPart() };
     return DataBody(isDelete, time, encoding, payload, dataOf(exts, attachment), sourceIn(exts), others);
 }
 
 ## A value that goes with a query, or with an answer that is an error.
 pub class Value {
     pub let encoding: Encoding;
-    pub let payload: bytes;
-    pub func constructor(encoding: Encoding, payload: bytes) {
+    pub let payload: BufferView;
+    pub func constructor(encoding: Encoding, payload: BufferView) {
         self.encoding = encoding;
         self.payload = payload;
     }
@@ -182,7 +183,7 @@ pub safe func writeQuery(edits w: WireWriter, q: QueryBody): void {
         Some(v) => {
             var b = WireWriter(v.payload.length() + 32);
             writeEncoding(edits: b, v.encoding);
-            b.raw(v.payload);
+            b.view_(v.payload);
             exts.push(zbufExt(3, b.toBytes()));
         }
         None => {}
@@ -216,7 +217,7 @@ pub safe func readQuery(edits r: WireReader): QueryBody {
     var value: Value? = None;
     match extWith(exts, QUERY_BODY) {
         Some(x) => {
-            var b = WireReader(x.data);
+            var b = WireReader(BufferView.of(x.data));
             let e = readEncoding(edits: b);
             value = Some(Value(e, b.rest()));
         }
@@ -246,7 +247,7 @@ pub safe func writeReply(edits w: WireWriter, a: ReplyBody): void {
             w.u8(ERR | (if (coded) { 64 } else { 0 }) | moreFlag(exts));
             if (coded) { writeEncoding(edits: w, v.encoding); }
             w.exts(exts);
-            w.sized(v.payload);
+            w.sizedView(v.payload);
         }
     }
 }
@@ -264,7 +265,7 @@ pub safe func readReply(edits r: WireReader): ReplyBody {
         if ((header & 64) != 0) { encoding = readEncoding(edits: r); }
         let exts = r.exts(header);
         let left = unknownExts(exts, [SOURCE], "an error reply");
-        let v = Value(encoding, r.sized());
+        let v = Value(encoding, r.sizedPart());
         return ReplyBody.Failure(v, exts);
     }
     throw ZenohError(E_ZENOH_PROTOCOL, "there is no answer " + kind.to_string());

@@ -13,6 +13,7 @@
 # A router's tables and rules, without the connections: which face has what, and where a message goes that came from one.
 # A face is one node that is connected. Messages for faces are taken with `takeOutput`.
 
+from io.buffer import (BufferView);
 from zenoh.error import (ZenohError, E_ZENOH_PROTOCOL);
 from zenoh.keyexpr import (includes, intersects, isConcrete);
 from zenoh.protocol.body import (DataBody, ReplyBody, Value);
@@ -610,7 +611,7 @@ pub class RouterTables {
                 let p: Pending = f.pending.get(id).unwrap();
                 if (self._now >= p.deadline) {
                     let gone = f.pending.remove(id);
-                    let late = ReplyBody.Failure(Value(Encoding(0), b"Timeout"), []);
+                    let late = ReplyBody.Failure(Value(Encoding(0), BufferView.of(b"Timeout")), []);
                     self._sendIfThere(p.source, NetworkMessage.Answer(Response(p.sourceId, fullExpr(""), p.qos, Some(f.id), 0, late)));
                     self._answered(p);
                 }

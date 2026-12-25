@@ -140,7 +140,7 @@ pub class Outbox {
     # A message that is too large for a batch, in parts that take a batch each.
     safe func _fragments(edits line: Line, priority: int, reliable: bool, body: WireWriter): void {
         line.closeBatch();
-        let all = body.toBytes();
+        let all = body.view();
         let room = self._batch - HEAD_ROOM - 4;
         var at = 0;
         while (at < all.length()) {

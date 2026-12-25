@@ -12,7 +12,7 @@ from zenoh.protocol.network import (NetworkMessage, Push);
 from zenoh.transport.link import (Link, LinkConfig, LinkEvent, comesAfter);
 
 func put(key: string, payload: bytes, qos: int): NetworkMessage {
-    return NetworkMessage.Data(Push(fullExpr(key), qos, DataBody(false, None, Encoding(0), payload, None, None)));
+    return NetworkMessage.Data(Push(fullExpr(key), qos, DataBody(false, None, Encoding(0), BufferView.of(payload), None, None)));
 }
 
 # Carry what `a` has to `b`, `step` bytes at a time.

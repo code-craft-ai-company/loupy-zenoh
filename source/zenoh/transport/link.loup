@@ -83,7 +83,7 @@ func firstNumberOf(a: ZenohId, b: ZenohId, mask: int): int {
 # What came in with one priority and one reliability.
 class Incoming {
     var _last: int;
-    var _parts: list[bytes];
+    var _parts: list[BufferView];
     var _size: int;
     var _lastPart: int;
     func constructor(first: int, mask: int) {
@@ -104,7 +104,7 @@ class Incoming {
         self._size = 0;
     }
     # The whole message, when this part is its last.
-    safe modifier func add(p: Fragment, mask: int, marked: bool, max: int): bytes? {
+    safe modifier func add(p: Fragment, mask: int, marked: bool, max: int): BufferView? {
         if (marked) {
             if (p.isFirst) { self.forget(); }
             if (p.isDropped or (not p.isFirst and self._parts.length() == 0)) {
@@ -123,9 +123,9 @@ class Incoming {
         self._lastPart = p.number;
         if (p.more) { return None; }
         let all = Buffer.allocate(self._size + 1);
-        for (x in self._parts) { if (x.length() > 0) { all.append(BufferView.of(x)); } }
+        for (x in self._parts) { all.append(x); }
         self.forget();
-        return Some(all.filled().toBytes());
+        return Some(all.filled());
     }
 }
 
@@ -280,9 +280,9 @@ pub class Link {
     pub func room(): Buffer {
         if (self._in._freeLength() < 65536) {
             # (what is there moves to the front)
-            let rest = self._in.filled().toBytes();
+            let rest = copyOf(self._in.filled());
             self._in.clear();
-            if (rest.length() > 0) { self._in.append(BufferView.of(rest)); }
+            self._in.append(rest);
         }
         return self._in;
     }
@@ -293,7 +293,8 @@ pub class Link {
             let v = b.filled();
             let size = v.byteAt(0) | (v.byteAt(1) << 8);
             if (b.length() < size + 2) { return; }
-            let data = v.slice(2, size + 2).toBytes();
+            # (one copy: the payloads of the messages in the batch are parts of it)
+            let data = copyOf(v.slice(2, size + 2));
             b.discard(size + 2);
             try {
                 self._batchIn(data);
@@ -303,7 +304,7 @@ pub class Link {
         }
     }
 
-    safe modifier func _batchIn(data: bytes): void {
+    safe modifier func _batchIn(data: BufferView): void {
         let r = WireReader(data);
         while (r.remaining() > 0 and self._state != IS_DOWN) {
             match readTransport(edits: r) {
@@ -414,6 +415,12 @@ pub class Link {
         self._state = IS_UP;
         self._events.push(LinkEvent.Up(peer, self._peerRole));
     }
+}
+
+func copyOf(v: BufferView): BufferView {
+    let b = Buffer.allocate(v.length() + 1);
+    b.append(v);
+    return b.filled();
 }
 
 func framed(w: WireWriter, into: Buffer): void {

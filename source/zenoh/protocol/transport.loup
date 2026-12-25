@@ -18,6 +18,7 @@
 
 # The messages between two nodes that are connected: the handshake, signs of life, and what carries network messages.
 
+from io.buffer import (BufferView);
 from zenoh.error import (ZenohError, E_ZENOH_PROTOCOL);
 from zenoh.protocol.core import (QOS_DEFAULT, ZenohId, writeIdWith);
 from zenoh.protocol.wire import (EXT_M, WireExt, WireReader, WireWriter, extWith, moreFlag, unitExt, unknownExts, z64Ext);
@@ -127,8 +128,8 @@ pub class Fragment {
     pub let isFirst: bool;
     ## The message will not be completed.
     pub let isDropped: bool;
-    pub let part: bytes;
-    pub func constructor(reliable: bool, more: bool, number: int, priority: int, isFirst: bool, isDropped: bool, part: bytes) {
+    pub let part: BufferView;
+    pub func constructor(reliable: bool, more: bool, number: int, priority: int, isFirst: bool, isDropped: bool, part: BufferView) {
         self.reliable = reliable;
         self.more = more;
         self.number = number;
@@ -211,7 +212,7 @@ pub safe func writeTransport(edits w: WireWriter, m: TransportMessage): void {
             w.u8(FRAGMENT | (if (p.reliable) { 32 } else { 0 }) | (if (p.more) { 64 } else { 0 }) | moreFlag(exts));
             w.zint(p.number);
             w.exts(exts);
-            w.raw(p.part);
+            w.view_(p.part);
         }
         TransportMessage.Admin => { throw ZenohError(E_ZENOH_PROTOCOL, "messages for administration are not sent"); }
     }

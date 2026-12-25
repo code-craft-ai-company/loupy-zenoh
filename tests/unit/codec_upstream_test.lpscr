@@ -3,6 +3,7 @@
 
 # Random messages that upstream's own codec wrote (tests/vectors/): each is read, written again, and must be the same bytes.
 
+from io.buffer import (BufferView);
 from debug.assert import (expect, expectEq);
 from io.fs import (readText);
 from system.text import (fromHex, toHex);
@@ -13,7 +14,7 @@ from zenoh.protocol.wire import (WireReader, WireWriter);
 
 safe func again(kind: string, hex: string): string {
     let data: bytes = fromHex(hex).unwrap();
-    var r = WireReader(data);
+    var r = WireReader(BufferView.of(data));
     var w = WireWriter(64);
     if (kind == "N") {
         let m = readNetwork(edits: r);

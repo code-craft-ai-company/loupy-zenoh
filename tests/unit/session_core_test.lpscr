@@ -3,6 +3,7 @@
 
 # A session's rules, without a network: messages in, messages and deliveries out.
 
+from io.buffer import (BufferView);
 from debug.assert import (expect, expectEq);
 from system.text import (toBytes);
 from zenoh.protocol.body import (DataBody, QueryBody, ReplyBody, Value);
@@ -15,7 +16,7 @@ from zenoh.session.types import (Delivery, Question, Reply, Sample);
 func value(text: string, time: int = -1): DataBody {
     var t: Timestamp? = None;
     if (time >= 0) { t = Some(Timestamp(time, ZenohId.parse("1"))); }
-    return DataBody(false, t, Encoding(0), toBytes(text), None, None);
+    return DataBody(false, t, Encoding(0), BufferView.of(toBytes(text)), None, None);
 }
 func keyText(k: WireExpr): string { return if (k.scope > 0) { "#" + k.scope.to_string() + k.suffix } else { k.suffix }; }
 safe func sent(edits s: SessionCore): string {
@@ -45,7 +46,7 @@ safe func delivered(edits s: SessionCore): string {
             Delivery.ToQuery(id, r) => {
                 match r.sample {
                     Some(x) => { out.push(id.to_string() + ">" + sampleText(x)); }
-                    None => { let v: Value = r.error!; out.push(id.to_string() + "!" + v.payload.decode()); }
+                    None => { let v: Value = r.error!; out.push(id.to_string() + "!" + v.payload.toText()); }
                 }
             }
             Delivery.QueryEnd(id) => { out.push(id.to_string() + "."); }
@@ -143,7 +144,7 @@ safe func test_queryables() {
     var refused = false;
     try { s.answer(4, "b", value("v")); } catch (Exception as e) { refused = true; }
     expect(refused, "not what was asked for");
-    s.fail(4, Value(Encoding(0), b"no"));
+    s.fail(4, Value(Encoding(0), BufferView.of(b"no")));
     s.finish(4);
     s.finish(4);
     s.answer(4, "a/x", value("late"));

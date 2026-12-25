@@ -7,6 +7,7 @@
 # A session's state and rules, without the connection: what the program asks for becomes messages (`takeMessages`), messages
 # that came in become deliveries (`takeDeliveries`).
 
+from io.buffer import (BufferView);
 from zenoh.error import (ZenohError, E_ZENOH_ARGUMENT, E_ZENOH_CLOSED);
 from zenoh.keyexpr import (checkKeyexpr, intersects, isConcrete);
 from zenoh.parameters import (acceptsAnyKey, parameter);
@@ -17,6 +18,7 @@ from zenoh.protocol.network import (DECLARE_FINAL, DECLARE_KEYEXPR, DECLARE_QUER
     Interest, MODE_CURRENT, MODE_CURRENT_FUTURE, MODE_FINAL, MODE_FUTURE, NetworkMessage, Push, Request, Response, ResponseFinal,
     TARGET_ALL_COMPLETE, TARGET_BEST_MATCHING, UNDECLARE_KEYEXPR, UNDECLARE_QUERYABLE, UNDECLARE_SUBSCRIBER, UNDECLARE_TOKEN,
     WANTS_KEYEXPRS, WANTS_TOKENS);
+from zenoh.protocol.wire import (NOTHING);
 from zenoh.session.names import (KeyNames);
 from zenoh.session.types import (Delivery, Question, Reply, Sample);
 
@@ -370,7 +372,7 @@ pub class SessionCore {
     pub safe modifier func tick(now: int): void {
         for (q in self._asked.values()) {
             if (now >= q.deadline) {
-                self._deliver(Delivery.ToQuery(q.id, Reply(None, Some(Value(Encoding.parse("zenoh/string"), b"Timeout")), None)));
+                self._deliver(Delivery.ToQuery(q.id, Reply(None, Some(Value(Encoding.parse("zenoh/string"), BufferView.of(b"Timeout"))), None)));
                 self._endFrom(q.id, true);
             }
         }
@@ -556,4 +558,4 @@ pub class SessionCore {
     }
 }
 
-func tokenBody(isDelete: bool): DataBody { return DataBody(isDelete, None, Encoding(0), b"", None, None); }
+func tokenBody(isDelete: bool): DataBody { return DataBody(isDelete, None, Encoding(0), NOTHING, None, None); }

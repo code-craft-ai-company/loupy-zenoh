@@ -19,7 +19,7 @@ async func work(session: Session, selector: string, timeout: int): Task[void] {
                     Some(s) => { println(">> Received ('" + s.key + "': '" + s.text() + "')"); }
                     None => {
                         let e: Value = r.error!;
-                        println(">> Received (ERROR: '" + e.payload.decode() + "')");
+                        println(">> Received (ERROR: '" + e.payload.toText() + "')");
                     }
                 }
             }
