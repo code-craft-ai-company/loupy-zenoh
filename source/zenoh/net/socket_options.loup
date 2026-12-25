@@ -1,0 +1,26 @@
+@mode(host.native)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+
+# TCP_NODELAY, which `net.tcp` does not offer: without it the kernel holds small messages back until the other side has
+# acknowledged the ones before. For Linux on x86_64.
+
+from net.tcp import (Stream);
+
+## Send what is written to the stream at once.
+@unsafe("a system call that only reads four bytes of this function's own stack")
+pub func sendAtOnce(s: Stream): void {
+    let fd = s.osHandle();
+    var result: int = 0;
+    # setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &1, 4), with the 1 on the stack, below what the function may use there
+    asm {
+        "sub rsp, 144"
+        "mov qword ptr [rsp], 1"
+        "mov r10, rsp"
+        "syscall"
+        "add rsp, 144"
+        out: result = "=a"
+        in: "a" = 54, "D" = fd, "S" = 6, "d" = 1, "r8" = 4
+        clobbers: ["rcx", "r10", "r11", "memory", "cc"]
+    }
+    # (if it does not work, messages are only slower)
+}

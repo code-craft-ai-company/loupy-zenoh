@@ -1,0 +1,51 @@
+@mode(host.native)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Ports: examples/examples/z_liveliness.rs
+# Ports: examples/examples/z_sub_liveliness.rs
+# Ports: examples/examples/z_get_liveliness.rs
+
+# Liveliness tokens: `z_liveliness token|sub|get [key expression] [router's locator]`
+
+from zenoh.session.api import (Session, SessionConfig, openSession);
+
+async func work(session: Session, what: string, key: string): Task[void] {
+    if (what == "token") {
+        let token = session.declareToken(key);
+        println("Declared LivelinessToken on '" + key + "'");
+        # (until the program is stopped)
+        return;
+    }
+    if (what == "get") {
+        let replies = session.livelinessGet(key);
+        var more = true;
+        while (more) {
+            match await replies.next() {
+                Some(r) => { match r.sample { Some(s) => { println(">> Alive token ('" + s.key + "')"); }, None => {} } }
+                None => { more = false; }
+            }
+        }
+        session.close();
+        return;
+    }
+    let subscriber = session.declareLivelinessSubscriber(key, true);
+    println("Declared LivelinessSubscriber on '" + key + "'");
+    var more = true;
+    while (more) {
+        match await subscriber.receive() {
+            Some(s) => { println((if (s.isDelete()) { ">> Dropped token ('" } else { ">> New alive token ('" }) + s.key + "')"); }
+            None => { more = false; }
+        }
+    }
+}
+
+async func main(): Task[void] {
+    let a = args();
+    let what = if (a.length() > 0) { a[0] } else { "token" };
+    let key = if (a.length() > 1) { a[1] } else { "group1/loup" };
+    let router = if (a.length() > 2) { a[2] } else { "tcp/127.0.0.1:7447" };
+    let session = await openSession(SessionConfig(connect=[router]));
+    await group {
+        spawn session.run();
+        spawn work(session, what, key);
+    }
+}

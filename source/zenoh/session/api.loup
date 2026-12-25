@@ -1,0 +1,592 @@
+@mode(host.native)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+# Ports: zenoh/src/api/session.rs (partial)
+# Ports: zenoh/src/api/publisher.rs (partial)
+# Ports: zenoh/src/api/subscriber.rs (partial)
+# Ports: zenoh/src/api/queryable.rs (partial)
+# Ports: zenoh/src/api/query.rs (partial)
+# Ports: zenoh/src/api/liveliness.rs (partial)
+
+# A client's session with a router.
+#
+#     let session = await openSession(SessionConfig(connect=["tcp/127.0.0.1:7447"]));
+#     await group {
+#         spawn session.run();
+#         spawn work(session);     # which ends with `await session.close()`
+#     }
+
+from core.time import (Duration, sleep);
+from zenoh.error import (ZenohError, E_ZENOH_ARGUMENT, E_ZENOH_CLOSED, E_ZENOH_CONNECT);
+from zenoh.keyexpr import (checkKeyexpr);
+from zenoh.net.connection import (Connection, dial, nowMs);
+from zenoh.net.node_id import (randomId);
+from zenoh.net.signal import (Inbox, Signal);
+from zenoh.parameters import (Selector);
+from zenoh.protocol.body import (CONSOLIDATION_AUTO, DataBody, Value);
+from zenoh.protocol.core import (CLIENT, Encoding, Qos, Timestamp, ZenohId, qosBits);
+from zenoh.protocol.network import (NetworkMessage, TARGET_BEST_MATCHING);
+from zenoh.protocol.transport import (CLOSE_GENERIC, CLOSE_INVALID);
+from zenoh.session.core import (EVERYONE, SessionCore);
+from zenoh.session.types import (Delivery, Question, Reply, Sample);
+from zenoh.transport.link import (LinkConfig, LinkEvent);
+
+pub struct SessionConfig {
+    ## Routers' locators: the first that answers is taken.
+    pub let connect: list[string] = ["tcp/127.0.0.1:7447"];
+    ## This session's id, in hexadecimal; "" for a new one.
+    pub let id: string = "";
+    ## Milliseconds of silence after which the router may think this session gone.
+    pub let lease: int = 10000;
+    ## Milliseconds that connecting to one locator may take.
+    pub let connectTimeout: int = 10000;
+    ## Connect again when the connection is lost, and declare everything again.
+    pub let reconnect: bool = true;
+    ## So many samples, queries or answers may wait for the program. When there are more, nothing is read from the router
+    ## until it has taken some.
+    pub let waiting: int = 256;
+}
+
+pub class PutOptions {
+    pub let encoding: Encoding;
+    pub let qos: Qos;
+    pub let attachment: bytes?;
+    pub let timestamp: Timestamp?;
+    ## EVERYONE, ONLY_REMOTE or ONLY_THIS_SESSION.
+    pub let whom: int;
+    pub func constructor(encoding: Encoding = Encoding(0), qos: Qos = Qos(), attachment: bytes? = None,
+            timestamp: Timestamp? = None, whom: int = EVERYONE) {
+        self.encoding = encoding;
+        self.qos = qos;
+        self.attachment = attachment;
+        self.timestamp = timestamp;
+        self.whom = whom;
+    }
+}
+pub class GetOptions {
+    pub let target: int;
+    pub let consolidation: int;
+    ## A value that goes with the query.
+    pub let value: Value?;
+    pub let attachment: bytes?;
+    ## Milliseconds.
+    pub let timeout: int;
+    pub let qos: Qos;
+    pub let whom: int;
+    pub func constructor(target: int = TARGET_BEST_MATCHING, consolidation: int = CONSOLIDATION_AUTO,
+            value: Value? = None, attachment: bytes? = None, timeout: int = 10000, qos: Qos = Qos(block=true),
+            whom: int = EVERYONE) {
+        self.target = target;
+        self.consolidation = consolidation;
+        self.value = value;
+        self.attachment = attachment;
+        self.timeout = timeout;
+        self.qos = qos;
+        self.whom = whom;
+    }
+}
+
+pub class Session {
+    pub let config: SessionConfig;
+    let _core: SessionCore;
+    var _connection: Connection;
+    var _closing: bool;
+    var _over: bool;
+    let _samples: dict[int, Inbox[Sample]];
+    let _questions: dict[int, Inbox[Question]];
+    let _replies: dict[int, Inbox[Reply]];
+
+    pub func constructor(config: SessionConfig, id: ZenohId, connection: Connection) {
+        self.config = config;
+        self._core = SessionCore(id);
+        self._connection = connection;
+        self._closing = false;
+        self._over = false;
+        self._samples = {};
+        self._questions = {};
+        self._replies = {};
+    }
+
+    pub func id(): ZenohId { return self._core.id; }
+    pub func isConnected(): bool { return self._core.isConnected(); }
+    pub func isClosed(): bool { return self._closing or self._over; }
+
+    func _open(): void { if (self.isClosed()) { throw ZenohError(E_ZENOH_CLOSED, "the session is closed"); } }
+
+    # What the core has to say goes out, and to the program.
+    pub safe modifier func _pump(): void {
+        let core = self._core;
+        let c = self._connection;
+        for (m in core.takeMessages()) { c.send(m); }
+        for (d in core.takeDeliveries()) {
+            match d {
+                Delivery.ToSubscriber(id, s) => {
+                    match self._samples.get(id) {
+                        Some(inbox) => { inbox.put(s); }
+                        None => {}
+                    }
+                }
+                Delivery.ToQueryable(id, q) => {
+                    match self._questions.get(id) {
+                        Some(inbox) => { inbox.put(q); }
+                        # (it was undeclared while the query was on its way)
+                        None => { core.finish(q.handle); }
+                    }
+                }
+                Delivery.ToQuery(id, r) => {
+                    match self._replies.get(id) {
+                        Some(inbox) => { inbox.put(r); }
+                        None => {}
+                    }
+                }
+                Delivery.QueryEnd(id) => {
+                    match self._replies.remove(id) {
+                        Some(inbox) => { inbox.close(); }
+                        None => {}
+                    }
+                }
+            }
+        }
+        if (core.hasOutput()) { self._pump(); }
+    }
+
+    # ---- data ----
+
+    ## Put a value for a key. A message whose quality of service is to block waits while too much is under way already.
+    pub async func put(key: string, payload: bytes, options: PutOptions = PutOptions()): Task[void] {
+        await self._data(checkKeyexpr(key), DataBody(false, options.timestamp, options.encoding, payload, options.attachment, None), options);
+    }
+    pub async func delete(key: string, options: PutOptions = PutOptions()): Task[void] {
+        await self._data(checkKeyexpr(key), DataBody(true, options.timestamp, Encoding(0), b"", options.attachment, None), options);
+    }
+    ## (`key` was checked.)
+    pub async func _data(key: string, body: DataBody, options: PutOptions): Task[void] {
+        self._open();
+        let bits = qosBits(options.qos);
+        if (options.qos.block) { await self._roomFor(bits); }
+        let core = self._core;
+        safe {
+            core.put(key, body, bits, options.whom);
+            self._pump();
+        }
+    }
+    async func _roomFor(bits: int): Task[void] {
+        while (self._core.isConnected() and self._connection.isCrowded(bits)) {
+            let c = self._connection;
+            await c.waitWritten();
+        }
+    }
+
+    ## A key expression that is put to often: it goes over the wire as a number.
+    pub safe func declarePublisher(key: string, options: PutOptions = PutOptions()): Publisher {
+        self._open();
+        let core = self._core;
+        let k = checkKeyexpr(key);
+        core.declareKeyexpr(k);
+        self._pump();
+        return Publisher(self, k, options);
+    }
+    ## Samples for all keys that match, from others and from this session.
+    pub safe func declareSubscriber(key: string): Subscriber {
+        self._open();
+        let core = self._core;
+        let id = core.subscribe(key);
+        return self._subscriber(id, checkKeyexpr(key), false);
+    }
+    safe modifier func _subscriber(id: int, key: string, ofTokens: bool): Subscriber {
+        let inbox: Inbox[Sample] = Inbox(self.config.waiting);
+        self._samples.set(id, inbox);
+        self._pump();
+        return Subscriber(self, id, key, inbox, ofTokens);
+    }
+    pub safe modifier func _undeclareSubscriber(id: int, ofTokens: bool): void {
+        let core = self._core;
+        if (ofTokens) { core.unwatchTokens(id); } else { core.unsubscribe(id); }
+        match self._samples.remove(id) {
+            Some(inbox) => { inbox.close(); }
+            None => {}
+        }
+        self._pump();
+    }
+
+    # ---- queries ----
+
+    ## Be asked for keys that match. `complete`: this queryable has all there is for the key expression.
+    pub safe func declareQueryable(key: string, complete: bool = false): Queryable {
+        self._open();
+        let core = self._core;
+        let id = core.declareQueryable(key, complete);
+        return self._queryable(id, checkKeyexpr(key));
+    }
+    safe modifier func _queryable(id: int, key: string): Queryable {
+        let inbox: Inbox[Question] = Inbox(self.config.waiting);
+        self._questions.set(id, inbox);
+        self._pump();
+        return Queryable(self, id, key, inbox);
+    }
+    pub safe modifier func _undeclareQueryable(id: int): void {
+        let core = self._core;
+        core.undeclareQueryable(id);
+        match self._questions.remove(id) {
+            Some(inbox) => {
+                # What was not taken is not answered.
+                var more = true;
+                while (more) {
+                    match inbox.takeNow() {
+                        Some(q) => { core.finish(q.handle); }
+                        None => { more = false; }
+                    }
+                }
+                inbox.close();
+            }
+            None => {}
+        }
+        self._pump();
+    }
+    ## Ask: `selector` is a key expression, with parameters after a `?` if there are any.
+    pub async func get(selector: string, options: GetOptions = GetOptions()): Task[Replies] {
+        self._open();
+        let s = Selector.parse(selector);
+        let bits = qosBits(options.qos);
+        if (options.qos.block) { await self._roomFor(bits); }
+        let core = self._core;
+        safe {
+            let id = core.ask(s.key, s.parameters, options.target, options.consolidation, options.value, options.attachment, bits,
+                options.timeout, nowMs(), options.whom);
+            return self._asked(id);
+        }
+    }
+    safe modifier func _asked(id: int): Replies {
+        let inbox: Inbox[Reply] = Inbox(self.config.waiting);
+        self._replies.set(id, inbox);
+        self._pump();
+        return Replies(self, id, inbox);
+    }
+    pub safe modifier func _forgetQuery(id: int): void {
+        let core = self._core;
+        core.forgetQuery(id);
+        match self._replies.remove(id) {
+            Some(inbox) => { inbox.close(); }
+            None => {}
+        }
+    }
+    pub async func _answer(handle: int, key: string, body: DataBody): Task[void] {
+        let k = checkKeyexpr(key);
+        await self._roomFor(8 | 5);
+        let core = self._core;
+        safe {
+            core.answer(handle, k, body);
+            self._pump();
+        }
+    }
+    pub safe func _fail(handle: int, v: Value): void {
+        let core = self._core;
+        core.fail(handle, v);
+        self._pump();
+    }
+    pub safe func _finish(handle: int): void {
+        let core = self._core;
+        core.finish(handle);
+        self._pump();
+    }
+
+    # ---- liveliness ----
+
+    ## A token: it is there as long as this session is, or until it is undeclared.
+    pub safe func declareToken(key: string): LivelinessToken {
+        self._open();
+        let core = self._core;
+        let id = core.declareToken(key);
+        self._pump();
+        return LivelinessToken(self, id, checkKeyexpr(key));
+    }
+    pub safe func _undeclareToken(id: int): void {
+        let core = self._core;
+        core.undeclareToken(id);
+        self._pump();
+    }
+    ## Tokens that come, as samples that are put, and that go, as deletes. With `history`, those that there are come first.
+    pub safe func declareLivelinessSubscriber(key: string, history: bool = false): Subscriber {
+        self._open();
+        let core = self._core;
+        let id = core.watchTokens(key, history);
+        return self._subscriber(id, checkKeyexpr(key), true);
+    }
+    ## Which tokens there are: a sample for each.
+    pub safe func livelinessGet(key: string, timeout: int = 10000): Replies {
+        self._open();
+        let core = self._core;
+        return self._asked(core.askTokens(key, timeout, nowMs()));
+    }
+
+    # ---- running ----
+
+    ## Does all of the session's work, and returns when it is closed; to be spawned. With `reconnect` false it also returns
+    ## when the connection is lost: the session is closed then.
+    pub async func run(): Task[void] {
+        while (not self._over) {
+            let c = self._connection;
+            await group {
+                spawn self._read(c);
+                spawn c.writeAll();
+                spawn c.watch();
+                spawn self._watchQueries(c);
+            }
+            c.release();
+            safe {
+                let core = self._core;
+                core.disconnected();
+                self._pump();
+            }
+            if (self._closing or not self.config.reconnect) { safe { self._end(); } } else { await self._again(); }
+        }
+    }
+    async func _read(c: Connection): Task[void] {
+        # (events of the handshake may have been left)
+        safe { self._events(c); }
+        while (await c.readSome()) {
+            safe { self._events(c); }
+            await self._roomForMore(c);
+        }
+    }
+    # The program has to take what came before more is read. The router's silence does not count then.
+    async func _roomForMore(c: Connection): Task[void] {
+        for (inbox in self._samples.values()) {
+            if (inbox.isFull()) { await c.pausedWhile(inbox.waitRoom()); }
+        }
+        for (inbox in self._questions.values()) {
+            if (inbox.isFull()) { await c.pausedWhile(inbox.waitRoom()); }
+        }
+        for (inbox in self._replies.values()) {
+            if (inbox.isFull()) { await c.pausedWhile(inbox.waitRoom()); }
+        }
+    }
+    safe modifier func _events(c: Connection): void {
+        let core = self._core;
+        let l = c.link;
+        for (e in l.takeEvents()) {
+            match e {
+                LinkEvent.Up(id, role) => { core.connected(); }
+                LinkEvent.Message(m) => {
+                    try {
+                        core.messageIn(m);
+                    } catch (Exception as x) {
+                        c.close(CLOSE_INVALID);
+                    }
+                }
+                LinkEvent.Down(why) => {}
+            }
+        }
+        self._pump();
+    }
+    async func _watchQueries(c: Connection): Task[void] {
+        let core = self._core;
+        while (not c.link.isDown()) {
+            await sleep(Duration.milliseconds(50));
+            safe {
+                core.tick(nowMs());
+                self._pump();
+            }
+        }
+    }
+    safe modifier func _connectWith(c: Connection): void { self._connection = c; }
+    # Connect again, as often as it takes.
+    async func _again(): Task[void] {
+        var pause = 1000;
+        while (not self._closing) {
+            try {
+                let c = await connectToOne(self.config, self._core.id);
+                safe { self._connectWith(c); }
+                return;
+            } catch (ZenohError as e) {
+                let core = self._core;
+                let until = nowMs() + pause;
+                while (nowMs() < until and not self._closing) {
+                    await sleep(Duration.milliseconds(50));
+                    safe {
+                        core.tick(nowMs());
+                        self._pump();
+                    }
+                }
+                if (pause < 4000) { pause = pause * 2; }
+            }
+        }
+        safe { self._end(); }
+    }
+    safe modifier func _end(): void {
+        self._over = true;
+        self._closeInboxes();
+    }
+    safe modifier func _closeInboxes(): void {
+        for (inbox in self._samples.values()) { inbox.close(); }
+        for (inbox in self._questions.values()) { inbox.close(); }
+        for (inbox in self._replies.values()) { inbox.close(); }
+    }
+
+    ## Close the session: what was put before is still sent. `run` returns when that is done.
+    pub safe func close(): void { self._close(); }
+    safe modifier func _close(): void {
+        if (self._closing) { return; }
+        self._closing = true;
+        # (the reader may be waiting for room in one of them)
+        self._closeInboxes();
+        let c = self._connection;
+        c.closeWhenWritten(CLOSE_GENERIC);
+    }
+}
+
+async func openedLink(c: Connection, timeout: int): Task[void] {
+    let until = nowMs() + timeout;
+    let l = c.link;
+    while (not l.isUp()) {
+        await c.writeNow();
+        if (nowMs() > until or not (await c.readSome())) {
+            var why = "no answer in time";
+            safe { for (e in l.takeEvents()) { match e { LinkEvent.Down(w) => { why = w; }, _ => {} } } }
+            c.release();
+            throw ZenohError(E_ZENOH_CONNECT, why);
+        }
+    }
+}
+async func connectToOne(config: SessionConfig, id: ZenohId): Task[Connection] {
+    if (config.connect.length() == 0) { throw ZenohError(E_ZENOH_ARGUMENT, "no router to connect to"); }
+    var failures: list[string] = [];
+    for (locator in config.connect) {
+        try {
+            let c = await dial(locator, LinkConfig(id, CLIENT, config.lease));
+            await openedLink(c, config.connectTimeout);
+            return c;
+        } catch (Exception as e) {
+            failures.push(locator + ": " + e.message);
+        }
+    }
+    throw ZenohError(E_ZENOH_CONNECT, failures.join("; "));
+}
+
+## Connect to a router. Then `session.run()` must be spawned for anything to happen.
+pub async func openSession(config: SessionConfig = SessionConfig()): Task[Session] {
+    let id = if (config.id == "") { randomId() } else { ZenohId.parse(config.id) };
+    let c = await connectToOne(config, id);
+    return Session(config, id, c);
+}
+
+pub class Publisher {
+    let _session: Session;
+    pub let key: string;
+    let _options: PutOptions;
+    pub func constructor(session: Session, key: string, options: PutOptions) {
+        self._session = session;
+        self.key = key;
+        self._options = options;
+    }
+    pub async func put(payload: bytes): Task[void] {
+        let o = self._options;
+        await self._session._data(self.key, DataBody(false, o.timestamp, o.encoding, payload, o.attachment, None), o);
+    }
+    pub async func delete(): Task[void] {
+        let o = self._options;
+        await self._session._data(self.key, DataBody(true, o.timestamp, Encoding(0), b"", o.attachment, None), o);
+    }
+}
+
+pub class Subscriber {
+    let _session: Session;
+    let _id: int;
+    pub let key: string;
+    let _box: Inbox[Sample];
+    let _ofTokens: bool;
+    pub func constructor(session: Session, id: int, key: string, inbox: Inbox[Sample], ofTokens: bool) {
+        self._session = session;
+        self._id = id;
+        self.key = key;
+        self._box = inbox;
+        self._ofTokens = ofTokens;
+    }
+    ## The next sample; None when there will be none, as the subscriber was undeclared or the session closed.
+    pub async func receive(): Task[Sample?] {
+        await self._box.waitFilled();
+        safe { return self._box.takeNow(); }
+    }
+    pub safe func undeclare(): void { self._session._undeclareSubscriber(self._id, self._ofTokens); }
+}
+
+pub class Queryable {
+    let _session: Session;
+    let _id: int;
+    pub let key: string;
+    let _box: Inbox[Question];
+    pub func constructor(session: Session, id: int, key: string, inbox: Inbox[Question]) {
+        self._session = session;
+        self._id = id;
+        self.key = key;
+        self._box = inbox;
+    }
+    ## The next query, which must be ended with `finish()`; None when there will be none.
+    pub async func receive(): Task[Query?] {
+        await self._box.waitFilled();
+        safe {
+            match self._box.takeNow() {
+                Some(q) => { return Some(Query(self._session, q)); }
+                None => { return None; }
+            }
+        }
+    }
+    pub safe func undeclare(): void { self._session._undeclareQueryable(self._id); }
+}
+
+## A query that wants answers.
+pub class Query {
+    let _session: Session;
+    pub let question: Question;
+    pub func constructor(session: Session, question: Question) {
+        self._session = session;
+        self.question = question;
+    }
+    pub func key(): string { return self.question.key; }
+    pub func parameters(): string { return self.question.parameters; }
+    ## Answer with a value for a key, which must match the query's.
+    pub async func reply(key: string, payload: bytes, options: PutOptions = PutOptions()): Task[void] {
+        let d = DataBody(false, options.timestamp, options.encoding, payload, options.attachment, None);
+        await self._session._answer(self.question.handle, key, d);
+    }
+    ## Answer that a key is deleted.
+    pub async func replyDelete(key: string, options: PutOptions = PutOptions()): Task[void] {
+        let d = DataBody(true, options.timestamp, Encoding(0), b"", options.attachment, None);
+        await self._session._answer(self.question.handle, key, d);
+    }
+    pub safe func replyError(payload: bytes, encoding: Encoding = Encoding(0)): void {
+        self._session._fail(self.question.handle, Value(encoding, payload));
+    }
+    ## There are no more answers. Until this is said who asked waits, up to its timeout.
+    pub safe func finish(): void { self._session._finish(self.question.handle); }
+}
+
+pub class Replies {
+    let _session: Session;
+    let _id: int;
+    let _box: Inbox[Reply];
+    pub func constructor(session: Session, id: int, inbox: Inbox[Reply]) {
+        self._session = session;
+        self._id = id;
+        self._box = inbox;
+    }
+    ## The next answer; None when there are no more.
+    pub async func next(): Task[Reply?] {
+        await self._box.waitFilled();
+        safe { return self._box.takeNow(); }
+    }
+    ## No more answers are wanted.
+    pub safe func cancel(): void { self._session._forgetQuery(self._id); }
+}
+
+pub class LivelinessToken {
+    let _session: Session;
+    let _id: int;
+    pub let key: string;
+    pub func constructor(session: Session, id: int, key: string) {
+        self._session = session;
+        self._id = id;
+        self.key = key;
+    }
+    pub safe func undeclare(): void { self._session._undeclareToken(self._id); }
+}

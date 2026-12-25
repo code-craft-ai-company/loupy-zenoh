@@ -1,0 +1,47 @@
+@mode(host.dual)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+# Ports: commons/zenoh-protocol/src/core/endpoint.rs (partial)
+# Ports: commons/zenoh-protocol/src/core/locator.rs (partial)
+
+# Where a node is reached: `tcp/127.0.0.1:7447`, `tcp/[::1]:7447`.
+
+from net.addressing import (IpAddr, SocketAddr);
+from zenoh.error import (ZenohError, E_ZENOH_ARGUMENT, E_ZENOH_UNSUPPORTED);
+
+pub const DEFAULT_PORT: int = 7447;
+
+func portIn(text: string, all: string): int {
+    var n = 0;
+    if (text == "" or text.length() > 5) { throw ZenohError(E_ZENOH_ARGUMENT, "'" + all + "' has no port"); }
+    for (var i = 0; i < text.length(); i = i + 1) {
+        let d = "0123456789".indexOf(text.substring(i, i + 1));
+        if (d < 0) { throw ZenohError(E_ZENOH_ARGUMENT, "'" + all + "' has no port"); }
+        n = n * 10 + d;
+    }
+    if (n > 65535) { throw ZenohError(E_ZENOH_ARGUMENT, "'" + all + "' has no port"); }
+    return n;
+}
+
+## The address of a TCP locator. Names other than `localhost` cannot be looked up: Loup's libraries have no DNS client.
+pub func addressOf(locator: string): SocketAddr {
+    let at = locator.indexOf("/");
+    if (at < 0) { throw ZenohError(E_ZENOH_ARGUMENT, "'" + locator + "' is no locator, such as tcp/127.0.0.1:7447"); }
+    let protocol = locator.substring(0, at);
+    let rest = locator.substring(at + 1, locator.length());
+    if (protocol != "tcp") { throw ZenohError(E_ZENOH_UNSUPPORTED, "only tcp locators are supported, not '" + locator + "'"); }
+    if (rest.contains("?") or rest.contains("#")) {
+        throw ZenohError(E_ZENOH_UNSUPPORTED, "locators with metadata or configuration are not supported: '" + locator + "'");
+    }
+    let colon = rest.lastIndexOf(":");
+    if (colon < 1) { throw ZenohError(E_ZENOH_ARGUMENT, "'" + locator + "' has no port"); }
+    var host = rest.substring(0, colon);
+    let port = portIn(rest.substring(colon + 1, rest.length()), locator);
+    if (host == "localhost") { host = "127.0.0.1"; }
+    if (host.startsWith("[") and host.endsWith("]")) { host = host.substring(1, host.length() - 1); }
+    try {
+        return SocketAddr(IpAddr.parse(host), port);
+    } catch (Exception as e) {
+        throw ZenohError(E_ZENOH_UNSUPPORTED, "'" + host + "' is no IP address, and names cannot be looked up");
+    }
+}

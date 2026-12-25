@@ -1,0 +1,170 @@
+@mode(host.native)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+# Ports: io/zenoh-links/zenoh-link-tcp/src/unicast.rs (partial)
+# Ports: io/zenoh-transport/src/unicast/universal/link.rs (partial)
+
+# A link on a TCP connection: tasks that read, write, and look at the time.
+
+from core.time import (Duration, sleep);
+from io.buffer import (Buffer);
+from net.tcp import (Endpoint, Stream, connectTo);
+from system.time import (monotonicNs);
+from zenoh.error import (ZenohError, E_ZENOH_CLOSED);
+from zenoh.net.locator import (addressOf);
+from zenoh.net.signal import (Signal);
+from zenoh.net.socket_options import (sendAtOnce);
+from zenoh.protocol.network import (NetworkMessage, qosOfMessage);
+from zenoh.protocol.core import (QOS_BLOCK);
+from zenoh.transport.link import (Link, LinkConfig, LinkEvent);
+
+pub func nowMs(): int { return monotonicNs() / 1000000; }
+
+## So many bytes may wait to be sent with one priority. A message that finds more waits, or is dropped, as it says.
+pub const MOST_WAITING: int = 4194304;
+
+pub class Connection {
+    pub let link: Link;
+    let _stream: Stream;
+    # There is something to write, or the end has come.
+    let _toWrite: Signal;
+    let _written: Signal;
+    var _over: bool;
+    # Nothing is read for a while: the other side's silence means nothing.
+    var _paused: bool;
+    # Why to close when all is written; -1 for not.
+    var _closing: int;
+
+    pub func constructor(stream: Stream, config: LinkConfig, opens: bool) {
+        self.link = Link(config, opens, nowMs());
+        self._stream = stream;
+        self._toWrite = Signal();
+        self._written = Signal();
+        self._over = false;
+        self._paused = false;
+        self._closing = 0 - 1;
+        self._toWrite.give();
+    }
+
+    ## Whether a message of this priority would have to wait.
+    pub func isCrowded(qos: int): bool { return self.link.waiting(qos & 7) > MOST_WAITING; }
+    ## Send a message. One that may be dropped is, when too much waits already.
+    pub safe func send(m: NetworkMessage): void {
+        let l = self.link;
+        if (not l.isUp()) { return; }
+        let qos = qosOfMessage(m);
+        if ((qos & QOS_BLOCK) == 0 and self.isCrowded(qos)) { return; }
+        l.send(m);
+        self._toWrite.give();
+    }
+    ## Wait until something was written.
+    pub async func waitWritten(): Task[void] { if (not self._over) { await self._written.wait(); } }
+    pub safe func close(reason: int): void {
+        let l = self.link;
+        l.close(reason);
+        self._toWrite.give();
+    }
+    ## Close without waiting for the other side to read what is being written.
+    pub safe modifier func abandon(reason: int): void {
+        self.close(reason);
+        self._end();
+    }
+    ## Close when all that waits is written.
+    pub safe modifier func closeWhenWritten(reason: int): void {
+        self._closing = reason;
+        self._toWrite.give();
+    }
+    safe modifier func _pause(on: bool): void {
+        self._paused = on;
+        let l = self.link;
+        l.heard(nowMs());
+    }
+    ## Wait for something, with which nothing is read. The link does not take that for the other side's silence.
+    pub async func pausedWhile(t: Task[void]): Task[void] {
+        safe { self._pause(true); }
+        await t;
+        safe { self._pause(false); }
+    }
+    ## The link may have something to say after it was given something.
+    pub func wake(): void { self._toWrite.give(); }
+
+    ## Wait for bytes, and give them to the link. False when nothing more will come.
+    pub async func readSome(): Task[bool] {
+        let l = self.link;
+        if (l.isDown()) { return false; }
+        try {
+            let b = l.room();
+            let n = await self._stream.read(b);
+            safe { if (n == 0) { l.lost("the connection was ended by the other side"); } else { l.received(nowMs()); } }
+        } catch (IoError as e) {
+            safe { l.lost("the connection broke: " + e.message); }
+        }
+        self._toWrite.give();
+        return not l.isDown();
+    }
+    ## Write what there is until the link is down.
+    pub async func writeAll(): Task[void] {
+        let l = self.link;
+        let out = Buffer.allocate(393216);
+        try {
+            var more = true;
+            while (more) {
+                await self._toWrite.wait();
+                more = not l.isDown();
+                var any = true;
+                while (any) {
+                    safe { any = l.nextOutput(out, nowMs()); }
+                    while (out.length() > 0) {
+                        let n = await self._stream.write(out.filled());
+                        out.discard(n);
+                    }
+                    if (any) { self._written.give(); }
+                }
+                if (self._closing >= 0 and more) { self.close(self._closing); }
+            }
+        } catch (IoError as e) {
+            safe { l.lost("the connection broke: " + e.message); }
+        }
+        safe { self._end(); }
+    }
+    ## Write what there is now, before `writeAll` is running.
+    pub async func writeNow(): Task[void] {
+        let l = self.link;
+        let out = Buffer.allocate(131072);
+        safe { let any = l.nextOutput(out, nowMs()); }
+        while (out.length() > 0) {
+            let n = await self._stream.write(out.filled());
+            out.discard(n);
+        }
+    }
+    ## Look at the time until the link is down.
+    pub async func watch(): Task[void] {
+        let l = self.link;
+        while (not self._over) {
+            await sleep(Duration.milliseconds(100));
+            safe {
+                if (self._paused) { l.heard(nowMs()); }
+                l.tick(nowMs());
+            }
+            if (l.isDown() or l.hasOutput()) { self._toWrite.give(); }
+        }
+    }
+    # (a read that waits ends with the connection)
+    safe modifier func _end(): void {
+        if (self._over) { return; }
+        self._over = true;
+        try { self._stream.shutdownWrite(); } catch (Exception as e) {}
+        try { self._stream.shutdownRead(); } catch (Exception as e) {}
+        self._written.give();
+    }
+    ## When all of its tasks are done.
+    pub func release(): void { try { self._stream.close(); } catch (Exception as e) {} }
+}
+
+## Connect to a locator. An exception if that cannot be.
+pub async func dial(locator: string, config: LinkConfig): Task[Connection] {
+    let address = addressOf(locator);
+    let s = await connectTo(Endpoint.Tcp(address));
+    sendAtOnce(s);
+    return Connection(s, config, true);
+}

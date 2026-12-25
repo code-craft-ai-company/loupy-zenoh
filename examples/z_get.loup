@@ -1,0 +1,42 @@
+@mode(host.native)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Ports: examples/examples/z_get.rs
+
+# Ask, and print the answers: `z_get [selector] [router's locator] [timeout in milliseconds]`
+
+from system.text import (parseInt);
+from zenoh.protocol.body import (Value);
+from zenoh.session.api import (GetOptions, Session, SessionConfig, openSession);
+
+async func work(session: Session, selector: string, timeout: int): Task[void] {
+    println("Sending Query '" + selector + "'...");
+    let replies = await session.get(selector, GetOptions(timeout=timeout));
+    var more = true;
+    while (more) {
+        match await replies.next() {
+            Some(r) => {
+                match r.sample {
+                    Some(s) => { println(">> Received ('" + s.key + "': '" + s.text() + "')"); }
+                    None => {
+                        let e: Value = r.error!;
+                        println(">> Received (ERROR: '" + e.payload.decode() + "')");
+                    }
+                }
+            }
+            None => { more = false; }
+        }
+    }
+    session.close();
+}
+
+async func main(): Task[void] {
+    let a = args();
+    let selector = if (a.length() > 0) { a[0] } else { "demo/example/**" };
+    let router = if (a.length() > 1) { a[1] } else { "tcp/127.0.0.1:7447" };
+    let timeout = if (a.length() > 2) { parseInt(a[2]).unwrap_or(10000) } else { 10000 };
+    let session = await openSession(SessionConfig(connect=[router]));
+    await group {
+        spawn session.run();
+        spawn work(session, selector, timeout);
+    }
+}

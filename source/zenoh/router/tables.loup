@@ -1,0 +1,620 @@
+@mode(host.dual)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+# Ports: zenoh/src/net/routing/dispatcher/face.rs (partial)
+# Ports: zenoh/src/net/routing/dispatcher/pubsub.rs (partial)
+# Ports: zenoh/src/net/routing/dispatcher/queries.rs (partial)
+# Ports: zenoh/src/net/routing/dispatcher/local_resources.rs (partial)
+# Ports: zenoh/src/net/routing/hat/broker/interests.rs (partial)
+# Ports: zenoh/src/net/routing/hat/broker/pubsub.rs (partial)
+# Ports: zenoh/src/net/routing/hat/broker/queries.rs (partial)
+# Ports: zenoh/src/net/routing/hat/broker/token.rs (partial)
+
+# A router's tables and rules, without the connections: which face has what, and where a message goes that came from one.
+# A face is one node that is connected. Messages for faces are taken with `takeOutput`.
+
+from zenoh.error import (ZenohError, E_ZENOH_PROTOCOL);
+from zenoh.keyexpr import (includes, intersects, isConcrete);
+from zenoh.protocol.body import (DataBody, ReplyBody, Value);
+from zenoh.protocol.core import (Encoding, WireExpr, ZenohId, fullExpr);
+from zenoh.protocol.network import (DECLARE_FINAL, DECLARE_KEYEXPR, DECLARE_QUERYABLE, DECLARE_SUBSCRIBER, DECLARE_TOKEN, Declare,
+    Interest, MODE_CURRENT, MODE_FINAL, MODE_FUTURE, NetworkMessage, Push, Request, Response, ResponseFinal, TARGET_ALL_COMPLETE,
+    TARGET_BEST_MATCHING, UNDECLARE_KEYEXPR, UNDECLARE_QUERYABLE, UNDECLARE_SUBSCRIBER, UNDECLARE_TOKEN, WANTS_AGGREGATE,
+    WANTS_QUERYABLES, WANTS_SUBSCRIBERS, WANTS_TOKENS);
+from zenoh.router.clock import (HybridClock);
+from zenoh.session.names import (KeyNames);
+
+## How long a query is waited for that does not say so itself, in milliseconds.
+pub const DEFAULT_QUERY_TIMEOUT: int = 10000;
+
+# The kinds of what faces have. A kind's declarations are DECLARE_SUBSCRIBER + 2 * kind, and + 1 to take them back.
+const SUBSCRIBERS: int = 0;
+const QUERYABLES: int = 1;
+const TOKENS: int = 2;
+
+func wantOf(kind: int): int {
+    if (kind == SUBSCRIBERS) { return WANTS_SUBSCRIBERS; }
+    if (kind == QUERYABLES) { return WANTS_QUERYABLES; }
+    return WANTS_TOKENS;
+}
+
+# Something that a face declared.
+class Declared {
+    pub let key: string;
+    pub let complete: bool;
+    pub let distance: int;
+    pub func constructor(key: string, complete: bool, distance: int) {
+        self.key = key;
+        self.complete = complete;
+        self.distance = distance;
+    }
+}
+# What several of them are together. (Subscribers and tokens have neither.)
+class Summary {
+    pub let complete: bool;
+    pub let distance: int;
+    pub func constructor(complete: bool, distance: int) {
+        self.complete = complete;
+        self.distance = distance;
+    }
+    pub func joinedWith(complete: bool, distance: int): Summary {
+        if (self.complete == complete) { return Summary(complete, if (distance < self.distance) { distance } else { self.distance }); }
+        return if (self.complete) { self } else { Summary(true, distance) };
+    }
+    pub func equals(o: Summary): bool { return self.complete == o.complete and self.distance == o.distance; }
+}
+class Told {
+    pub let id: int;
+    pub let what: Summary;
+    pub func constructor(id: int, what: Summary) {
+        self.id = id;
+        self.what = what;
+    }
+}
+class Wish {
+    pub let id: int;
+    pub let wants: int;
+    pub let key: string?;
+    pub func constructor(id: int, wants: int, key: string?) {
+        self.id = id;
+        self.wants = wants;
+        self.key = key;
+    }
+    pub func covers(key: string): bool {
+        match self.key {
+            Some(k) => { return intersects(k, key); }
+            None => { return true; }
+        }
+    }
+    # The one key expression that stands for all that match it, if that is wished for.
+    pub func aggregate(): string? {
+        if ((self.wants & WANTS_AGGREGATE) == 0) { return None; }
+        return self.key;
+    }
+}
+# A query at the face that is to answer it.
+class Pending {
+    pub let source: int;
+    pub let sourceId: int;
+    pub let qos: int;
+    pub let deadline: int;
+    pub let left: Remaining;
+    pub func constructor(source: int, sourceId: int, qos: int, deadline: int, left: Remaining) {
+        self.source = source;
+        self.sourceId = sourceId;
+        self.qos = qos;
+        self.deadline = deadline;
+        self.left = left;
+    }
+}
+class Remaining {
+    pub var count: int;
+    pub func constructor(count: int) { self.count = count; }
+    pub safe modifier func less(): int {
+        self.count = self.count - 1;
+        return self.count;
+    }
+}
+# What a face declared of one kind: by number, and how it was told of what others have.
+class Part {
+    pub let has: dict[int, Declared];
+    pub let told: dict[string, Told];
+    pub func constructor() {
+        self.has = {};
+        self.told = {};
+    }
+}
+
+class Face {
+    pub let number: int;
+    pub let id: ZenohId;
+    pub let role: int;
+    pub let names: KeyNames;
+    pub let parts: list[Part];
+    pub let wishes: dict[int, Wish];
+    pub let pending: dict[int, Pending];
+    var _next: int;
+    pub func constructor(number: int, id: ZenohId, role: int) {
+        self.number = number;
+        self.id = id;
+        self.role = role;
+        self.names = KeyNames();
+        self.parts = [Part(), Part(), Part()];
+        self.wishes = {};
+        self.pending = {};
+        self._next = 1;
+    }
+    pub safe modifier func fresh(): int {
+        let n = self._next;
+        self._next = (n + 1) & 0x7FFFFFFF;
+        return n;
+    }
+    pub func hasWishFor(kind: int): bool {
+        let want = wantOf(kind);
+        for (w in self.wishes.values()) { if ((w.wants & want) != 0) { return true; } }
+        return false;
+    }
+}
+
+# All that faces declared of one kind for one key expression: the face, and its declarations' numbers there.
+class Holder {
+    pub let face: int;
+    pub let id: int;
+    pub let what: Declared;
+    pub func constructor(face: int, id: int, what: Declared) {
+        self.face = face;
+        self.id = id;
+        self.what = what;
+    }
+}
+class Index {
+    # By key expression, those without wildcards apart: most keys are found there at once.
+    var _concrete: dict[string, list[Holder]];
+    var _wild: dict[string, list[Holder]];
+    pub func constructor() {
+        self._concrete = {};
+        self._wild = {};
+    }
+    pub func at(key: string): list[Holder] {
+        if (isConcrete(key)) { return self._concrete.get(key).unwrap_or([]); }
+        return self._wild.get(key).unwrap_or([]);
+    }
+    safe modifier func _set(key: string, all: list[Holder]): void {
+        if (isConcrete(key)) {
+            if (all.length() == 0) { let old = self._concrete.remove(key); } else { self._concrete.set(key, all); }
+        } else {
+            if (all.length() == 0) { let old = self._wild.remove(key); } else { self._wild.set(key, all); }
+        }
+    }
+    pub safe modifier func add(h: Holder): void {
+        var all: list[Holder] = [];
+        for (x in self.at(h.what.key)) { all.push(x); }
+        all.push(h);
+        self._set(h.what.key, all);
+    }
+    pub safe modifier func remove(key: string, face: int, id: int): void {
+        var all: list[Holder] = [];
+        for (x in self.at(key)) { if (x.face != face or x.id != id) { all.push(x); } }
+        self._set(key, all);
+    }
+    # All whose key expression has keys in common with this one.
+    pub func matching(key: string): list[Holder] {
+        var out: list[Holder] = [];
+        if (isConcrete(key)) {
+            for (h in self.at(key)) { out.push(h); }
+        } else {
+            for (k in self._concrete.keys()) {
+                if (intersects(key, k)) { for (h in self._concrete.get(k).unwrap()) { out.push(h); } }
+            }
+        }
+        for (k in self._wild.keys()) {
+            if (intersects(key, k)) { for (h in self._wild.get(k).unwrap()) { out.push(h); } }
+        }
+        return out;
+    }
+    pub func all(): list[Holder] {
+        var out: list[Holder] = [];
+        for (hs in self._concrete.values()) { for (h in hs) { out.push(h); } }
+        for (hs in self._wild.values()) { for (h in hs) { out.push(h); } }
+        return out;
+    }
+}
+
+## A message that is to go out, and to which face.
+pub class Output {
+    pub let face: int;
+    pub let message: NetworkMessage;
+    pub func constructor(face: int, message: NetworkMessage) {
+        self.face = face;
+        self.message = message;
+    }
+}
+
+pub class RouterTables {
+    pub let id: ZenohId;
+    let _faces: dict[int, Face];
+    let _indexes: list[Index];
+    let _clock: HybridClock;
+    # To which faces samples for a key go, for the keys that were seen lately.
+    let _routes: dict[string, list[int]];
+    var _nextFace: int;
+    var _output: list[Output];
+    # The time as the caller last told it: milliseconds of a clock that only goes forward, and `ntpTime` of the day's.
+    var _now: int;
+    var _wall: int;
+
+    pub func constructor(id: ZenohId) {
+        self.id = id;
+        self._faces = {};
+        self._indexes = [Index(), Index(), Index()];
+        self._clock = HybridClock(id);
+        self._routes = {};
+        self._nextFace = 1;
+        self._output = [];
+        self._now = 0;
+        self._wall = 0;
+    }
+
+    pub safe modifier func setTime(now: int, wall: int): void {
+        self._now = now;
+        self._wall = wall;
+    }
+    pub safe modifier func takeOutput(): list[Output] {
+        let out = self._output;
+        self._output = [];
+        return out;
+    }
+    pub func faceCount(): int { return self._faces.length(); }
+    ## Whether a node with this id is connected.
+    pub func hasNode(id: ZenohId): bool {
+        for (f in self._faces.values()) { if (f.id.equals(id)) { return true; } }
+        return false;
+    }
+
+    safe modifier func _send(face: int, m: NetworkMessage): void { self._output.push(Output(face, m)); }
+    safe modifier func _declare(face: int, interest: int, kind: int, id: int, key: string, what: Summary): void {
+        let d = Declare(interest, kind, id, Some(fullExpr(key)), what.complete, what.distance);
+        self._send(face, NetworkMessage.Declaration(d));
+    }
+
+    # ---- faces ----
+
+    pub safe modifier func addFace(id: ZenohId, role: int): int {
+        let n = self._nextFace;
+        self._nextFace = n + 1;
+        self._faces.set(n, Face(n, id, role));
+        return n;
+    }
+    ## The face is gone, with all that it had. Queries that it was to answer are done.
+    pub safe modifier func removeFace(number: int): void {
+        match self._faces.remove(number) {
+            Some(f) => {
+                for (kind in [SUBSCRIBERS, QUERYABLES, TOKENS]) {
+                    for (id in f.parts[kind].has.keys()) {
+                        let d: Declared = f.parts[kind].has.get(id).unwrap();
+                        self._indexes[kind].remove(d.key, number, id);
+                        self._changed(kind, d.key);
+                    }
+                }
+                for (p in f.pending.values()) { self._answered(p); }
+            }
+            None => {}
+        }
+    }
+
+    ## A message came from a face. An exception means that it does not keep to the protocol.
+    pub safe modifier func messageIn(number: int, m: NetworkMessage): void {
+        match self._faces.get(number) {
+            Some(f) => {
+                match m {
+                    NetworkMessage.Data(p) => { self._pushIn(f, p); }
+                    NetworkMessage.Query(q) => { self._requestIn(f, q); }
+                    NetworkMessage.Answer(a) => { self._responseIn(f, a); }
+                    NetworkMessage.AnswersEnd(e) => {
+                        match f.pending.remove(e.request) {
+                            Some(p) => { self._answered(p); }
+                            None => {}
+                        }
+                    }
+                    NetworkMessage.Wish(i) => { self._wishIn(f, i); }
+                    NetworkMessage.Declaration(d) => { self._declarationIn(f, d); }
+                    NetworkMessage.Admin => {}
+                }
+            }
+            None => {}
+        }
+    }
+
+    # ---- declarations ----
+
+    safe modifier func _declarationIn(f: Face, d: Declare): void {
+        let face = f;
+        if (d.kind == DECLARE_KEYEXPR) {
+            face.names.learn(d.id, face.names.spelledOut(d.key!));
+            return;
+        }
+        if (d.kind == UNDECLARE_KEYEXPR) {
+            face.names.unlearn(d.id);
+            return;
+        }
+        # (a client that was told all it wished for has nothing more to say about it)
+        if (d.kind == DECLARE_FINAL) { return; }
+        let kind = (d.kind - DECLARE_SUBSCRIBER) >> 1;
+        let part = face.parts[kind];
+        match part.has.remove(d.id) {
+            Some(old) => {
+                self._indexes[kind].remove(old.key, face.number, d.id);
+                self._changed(kind, old.key);
+            }
+            None => {}
+        }
+        if ((d.kind & 1) == 0) {
+            let what = Declared(face.names.spelledOut(d.key!), d.complete, d.distance);
+            part.has.set(d.id, what);
+            self._indexes[kind].add(Holder(face.number, d.id, what));
+            self._changed(kind, what.key);
+        }
+    }
+
+    # Whether what `holder` has counts for `face`: what a face has itself is not told to it, except tokens.
+    func _counts(kind: int, holder: int, face: int): bool { return holder != face or kind == TOKENS; }
+
+    # What others have for this one key expression.
+    func _summaryAt(kind: int, face: int, key: string): Summary? {
+        var out: Summary? = None;
+        for (h in self._indexes[kind].at(key)) {
+            if (self._counts(kind, h.face, face)) {
+                out = match out {
+                    Some(s) => Some(s.joinedWith(h.what.complete, h.what.distance)),
+                    None => Some(Summary(h.what.complete, h.what.distance))
+                };
+            }
+        }
+        return out;
+    }
+    # What others have that matches a key expression, as if it were all for that one.
+    func _summaryOver(kind: int, face: int, key: string): Summary? {
+        var out: Summary? = None;
+        for (h in self._indexes[kind].matching(key)) {
+            if (self._counts(kind, h.face, face)) {
+                let complete = h.what.complete and includes(h.what.key, key);
+                out = match out {
+                    Some(s) => Some(s.joinedWith(complete, h.what.distance)),
+                    None => Some(Summary(complete, h.what.distance))
+                };
+            }
+        }
+        return out;
+    }
+    # What a face is to know under this key expression by its wishes.
+    func _due(kind: int, f: Face, key: string): Summary? {
+        let want = wantOf(kind);
+        var single = false;
+        for (w in f.wishes.values()) {
+            if ((w.wants & want) != 0) {
+                match w.aggregate() {
+                    Some(k) => { if (k == key) { return self._summaryOver(kind, f.number, key); } }
+                    None => { if (w.covers(key)) { single = true; } }
+                }
+            }
+        }
+        if (single) { return self._summaryAt(kind, f.number, key); }
+        return None;
+    }
+    # What faces have for this key expression changed: tell those that wish to know.
+    safe modifier func _changed(kind: int, key: string): void {
+        if (kind == SUBSCRIBERS) { self._routes.clear(); }
+        for (f in self._faces.values()) {
+            if (f.hasWishFor(kind)) {
+                self._refresh(kind, f, key);
+                var others: list[string] = [];
+                for (w in f.wishes.values()) {
+                    if ((w.wants & wantOf(kind)) != 0) {
+                        match w.aggregate() {
+                            Some(k) => { if (k != key and not others.contains(k) and intersects(k, key)) { others.push(k); } }
+                            None => {}
+                        }
+                    }
+                }
+                for (k in others) { self._refresh(kind, f, k); }
+            }
+        }
+    }
+    safe modifier func _refresh(kind: int, f: Face, key: string): void {
+        let part = f.parts[kind];
+        match self._due(kind, f, key) {
+            Some(s) => {
+                var id = 0;
+                match part.told.get(key) {
+                    Some(t) => {
+                        if (t.what.equals(s)) { return; }
+                        id = t.id;
+                    }
+                    None => {
+                        let face = f;
+                        id = face.fresh();
+                    }
+                }
+                part.told.set(key, Told(id, s));
+                self._declare(f.number, -1, DECLARE_SUBSCRIBER + 2 * kind, id, key, s);
+            }
+            None => {
+                match part.told.remove(key) {
+                    Some(t) => {
+                        let d = Declare(-1, UNDECLARE_SUBSCRIBER + 2 * kind, t.id, None);
+                        self._send(f.number, NetworkMessage.Declaration(d));
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+
+    safe modifier func _wishIn(f: Face, i: Interest): void {
+        let face = f;
+        if (i.mode == MODE_FINAL) {
+            match face.wishes.remove(i.id) {
+                Some(w) => {
+                    # What only this wish was for is forgotten, without a word.
+                    for (kind in [SUBSCRIBERS, QUERYABLES, TOKENS]) {
+                        let part = face.parts[kind];
+                        for (key in part.told.keys()) {
+                            match self._due(kind, face, key) {
+                                Some(s) => {}
+                                None => { let old = part.told.remove(key); }
+                            }
+                        }
+                    }
+                }
+                None => {}
+            }
+            return;
+        }
+        let key: string? = match i.key { Some(k) => Some(face.names.spelledOut(k)), None => None };
+        let w = Wish(i.id, i.wants, key);
+        let lasting = (i.mode & MODE_FUTURE) != 0;
+        if (lasting) { face.wishes.set(i.id, w); }
+        if ((i.mode & MODE_CURRENT) == 0) { return; }
+        for (kind in [SUBSCRIBERS, QUERYABLES, TOKENS]) {
+            if ((i.wants & wantOf(kind)) != 0) {
+                match w.aggregate() {
+                    Some(k) => {
+                        match self._summaryOver(kind, face.number, k) {
+                            Some(s) => { self._tellNow(kind, face, i.id, lasting, k, s); }
+                            None => {}
+                        }
+                    }
+                    None => {
+                        let there = match key { Some(k) => self._indexes[kind].matching(k), None => self._indexes[kind].all() };
+                        var done: dict[string, bool] = {};
+                        for (h in there) {
+                            if (self._counts(kind, h.face, face.number) and not done.contains(h.what.key)) {
+                                done.set(h.what.key, true);
+                                self._tellNow(kind, face, i.id, lasting, h.what.key, self._summaryAt(kind, face.number, h.what.key)!);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self._send(face.number, NetworkMessage.Declaration(Declare(i.id, DECLARE_FINAL, 0, None)));
+    }
+    safe modifier func _tellNow(kind: int, f: Face, interest: int, lasting: bool, key: string, s: Summary): void {
+        var id = 0;
+        if (lasting) {
+            let face = f;
+            let part = face.parts[kind];
+            id = match part.told.get(key) { Some(t) => t.id, None => face.fresh() };
+            part.told.set(key, Told(id, s));
+        }
+        self._declare(f.number, interest, DECLARE_SUBSCRIBER + 2 * kind, id, key, s);
+    }
+
+    # ---- samples ----
+
+    safe modifier func _pushIn(f: Face, p: Push): void {
+        let key = f.names.spelledOut(p.key);
+        var to: list[int] = [];
+        match self._routes.get(key) {
+            Some(known) => { to = known; }
+            None => {
+                for (h in self._indexes[SUBSCRIBERS].matching(key)) { if (not to.contains(h.face)) { to.push(h.face); } }
+                if (self._routes.length() >= 16384) { self._routes.clear(); }
+                self._routes.set(key, to);
+            }
+        }
+        if (to.length() == 0 or (to.length() == 1 and to[0] == f.number)) { return; }
+        var body = p.body;
+        let stamped = match body.timestamp { Some(t) => self._clock.saw(t, self._wall), None => false };
+        if (not stamped) { body = body.stamped(self._clock.stamp(self._wall)); }
+        let m = NetworkMessage.Data(Push(fullExpr(key), p.qos, body));
+        for (n in to) { if (n != f.number) { self._send(n, m); } }
+    }
+
+    # ---- queries ----
+
+    safe modifier func _requestIn(f: Face, q: Request): void {
+        let key = f.names.spelledOut(q.key);
+        # For each face that has queryables for it, whether one of them has all there is, and how near the nearest such is.
+        var candidates: dict[int, Summary] = {};
+        for (h in self._indexes[QUERYABLES].matching(key)) {
+            if (h.face != f.number) {
+                let complete = h.what.complete and includes(h.what.key, key);
+                let s: Summary = match candidates.get(h.face) {
+                    Some(before) => before.joinedWith(complete, h.what.distance),
+                    None => Summary(complete, h.what.distance)
+                };
+                candidates.set(h.face, s);
+            }
+        }
+        var to: list[int] = [];
+        if (q.target != TARGET_ALL_COMPLETE) { to = candidates.keys(); }
+        if (q.target != TARGET_ALL_COMPLETE and q.target != TARGET_BEST_MATCHING) {
+            # (all)
+        } else {
+            var nearest = 0 - 1;
+            var distance = 0;
+            var complete: list[int] = [];
+            for (n in candidates.keys()) {
+                let s: Summary = candidates.get(n).unwrap();
+                if (s.complete) {
+                    complete.push(n);
+                    if (nearest < 0 or s.distance < distance) {
+                        nearest = n;
+                        distance = s.distance;
+                    }
+                }
+            }
+            if (q.target == TARGET_ALL_COMPLETE) { to = complete; } else if (nearest >= 0) { to = [nearest]; }
+        }
+        if (to.length() == 0) {
+            self._send(f.number, NetworkMessage.AnswersEnd(ResponseFinal(q.id, q.qos)));
+            return;
+        }
+        let deadline = self._now + (if (q.timeout > 0) { q.timeout } else { DEFAULT_QUERY_TIMEOUT });
+        let left = Remaining(to.length());
+        for (n in to) {
+            let face: Face = self._faces.get(n).unwrap();
+            let id = face.fresh();
+            face.pending.set(id, Pending(f.number, q.id, q.qos, deadline, left));
+            let m = Request(id, fullExpr(key), q.qos, q.target, q.budget, q.timeout, q.body);
+            self._send(n, NetworkMessage.Query(m));
+        }
+    }
+    safe modifier func _responseIn(f: Face, a: Response): void {
+        match f.pending.get(a.request) {
+            Some(p) => {
+                # (an answer that is an error has no key expression)
+                let none = a.key.scope == 0 and a.key.suffix == "";
+                let key = if (none) { "" } else { f.names.spelledOut(a.key) };
+                let m = Response(p.sourceId, fullExpr(key), p.qos, a.responder, a.responderEntity, a.body);
+                self._sendIfThere(p.source, NetworkMessage.Answer(m));
+            }
+            # (it came too late)
+            None => {}
+        }
+    }
+    # One of the faces that were asked is done, or gone.
+    safe modifier func _answered(p: Pending): void {
+        let left = p.left;
+        if (left.less() == 0) { self._sendIfThere(p.source, NetworkMessage.AnswersEnd(ResponseFinal(p.sourceId, p.qos))); }
+    }
+    safe modifier func _sendIfThere(face: int, m: NetworkMessage): void {
+        if (self._faces.contains(face)) { self._send(face, m); }
+    }
+
+    ## Time has passed (tell it with `setTime` first): faces may have let a query wait for too long.
+    pub safe modifier func tick(): void {
+        for (f in self._faces.values()) {
+            for (id in f.pending.keys()) {
+                let p: Pending = f.pending.get(id).unwrap();
+                if (self._now >= p.deadline) {
+                    let gone = f.pending.remove(id);
+                    let late = ReplyBody.Failure(Value(Encoding(0), b"Timeout"), []);
+                    self._sendIfThere(p.source, NetworkMessage.Answer(Response(p.sourceId, fullExpr(""), p.qos, Some(f.id), 0, late)));
+                    self._answered(p);
+                }
+            }
+        }
+    }
+}

@@ -3,3 +3,5 @@
 /tools/vectors/Cargo.lock
 __pycache__/
 /tools/vectors/zenoh
+/.temp/
+.loup-cache/

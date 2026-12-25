@@ -1,0 +1,27 @@
+@mode(host.native)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Ports: examples/examples/z_put.rs
+
+# Put one value: `z_put [key] [value] [router's locator]`
+
+from system.text import (toBytes);
+from zenoh.protocol.core import (Encoding, Qos);
+from zenoh.session.api import (PutOptions, Session, SessionConfig, openSession);
+
+async func work(session: Session, key: string, value: string): Task[void] {
+    println("Putting Data ('" + key + "': '" + value + "')...");
+    await session.put(key, toBytes(value), PutOptions(encoding=Encoding.parse("text/plain"), qos=Qos(block=true)));
+    session.close();
+}
+
+async func main(): Task[void] {
+    let a = args();
+    let key = if (a.length() > 0) { a[0] } else { "demo/example/loup-put" };
+    let value = if (a.length() > 1) { a[1] } else { "Put from Loup!" };
+    let router = if (a.length() > 2) { a[2] } else { "tcp/127.0.0.1:7447" };
+    let session = await openSession(SessionConfig(connect=[router]));
+    await group {
+        spawn session.run();
+        spawn work(session, key, value);
+    }
+}

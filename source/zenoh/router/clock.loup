@@ -1,0 +1,40 @@
+@mode(host.dual)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+
+# A hybrid logical clock: the time, but later at each look, and never behind a timestamp that was seen. Upstream takes it from
+# the crate uhlc 0.8, whose rules these are.
+
+from zenoh.protocol.core import (Timestamp, ZenohId);
+
+## 32 bits of seconds since 1970 and 32 of fractions, from nanoseconds since 1970.
+pub func ntpTime(ns: int): int {
+    let seconds = ns / 1000000000;
+    return (seconds << 32) | (((ns - seconds * 1000000000) << 32) / 1000000000);
+}
+
+# The low four bits count, the others are the time.
+const COUNT_BITS: int = 15;
+## 500 ms: a timestamp that is further ahead is not believed.
+const MOST_AHEAD: int = 0x80000000;
+
+pub class HybridClock {
+    let _id: ZenohId;
+    var _last: int;
+    pub func constructor(id: ZenohId) {
+        self._id = id;
+        self._last = 0;
+    }
+    ## A new timestamp. `now` is what `ntpTime` gives.
+    pub safe modifier func stamp(now: int): Timestamp {
+        let t = now - (now & COUNT_BITS);
+        if (t > self._last - (self._last & COUNT_BITS)) { self._last = t; } else { self._last = self._last + 1; }
+        return Timestamp(self._last, self._id);
+    }
+    ## Take note of a timestamp from elsewhere. False if it is too far ahead to be true.
+    pub safe modifier func saw(t: Timestamp, now: int): bool {
+        if (t.time < 0 or t.time - now > MOST_AHEAD) { return false; }
+        if (t.time > self._last) { self._last = t.time; }
+        return true;
+    }
+}

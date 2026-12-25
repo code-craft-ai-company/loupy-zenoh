@@ -1,0 +1,14 @@
+@mode(host.native)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+
+from zenoh.protocol.core import (ZenohId);
+
+## An id that no other node has. Needs the `entropy` capability.
+pub func randomId(): ZenohId {
+    while (true) {
+        let b: bytes = runtime.entropy().bytes(16);
+        # (an id does not end in a byte that is 0; one that is all but that is not worth keeping)
+        if (b[15] >= 16) { return ZenohId(b); }
+    }
+    throw Exception("unreachable");
+}

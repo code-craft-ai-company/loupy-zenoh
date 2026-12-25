@@ -1,0 +1,66 @@
+@mode(host.native)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+
+# Tasks that wait for each other, and lines of things for tasks to take.
+
+from core.time import (Duration, sleep);
+from sync.semaphore import (Semaphore);
+
+## Tells one waiting task that there is something to look at. Told several times before it looks, it looks once.
+pub class Signal {
+    let _s: Semaphore;
+    pub func constructor() { self._s = Semaphore(0); }
+    pub func give(): void { if (self._s.available() == 0) { self._s.release(); } }
+    pub async func wait(): Task[void] { await self._s.acquireAsync(); }
+}
+
+## A line of things that one task puts in and another takes out.
+pub class Inbox[T] {
+    let _capacity: int;
+    var _items: list[T];
+    var _from: int;
+    var _closed: bool;
+    let _filled: Signal;
+    let _emptied: Signal;
+
+    pub func constructor(capacity: int) {
+        self._capacity = capacity;
+        self._items = [];
+        self._from = 0;
+        self._closed = false;
+        self._filled = Signal();
+        self._emptied = Signal();
+    }
+    pub func length(): int { return self._items.length() - self._from; }
+    pub func isFull(): bool { return self.length() >= self._capacity and not self._closed; }
+    pub func isClosed(): bool { return self._closed; }
+    pub safe modifier func put(item: T): void {
+        if (self._closed) { return; }
+        self._items.push(item);
+        self._filled.give();
+    }
+    ## What is in the line can still be taken.
+    pub safe modifier func close(): void {
+        self._closed = true;
+        self._filled.give();
+        self._emptied.give();
+    }
+    pub safe modifier func takeNow(): T? {
+        if (self._from >= self._items.length()) { return None; }
+        let x: T = self._items[self._from];
+        self._from = self._from + 1;
+        if (self._from >= 256 or self._from == self._items.length()) {
+            self._items = self._items.slice(self._from, self._items.length());
+            self._from = 0;
+        }
+        if (not self.isFull()) { self._emptied.give(); }
+        return Some(x);
+    }
+    ## Wait until there is something, or until there will be nothing more.
+    pub async func waitFilled(): Task[void] {
+        while (self.length() == 0 and not self._closed) { await self._filled.wait(); }
+        # (for another task that may wait, too)
+        if (self._closed) { self._filled.give(); }
+    }
+    pub async func waitRoom(): Task[void] { while (self.isFull()) { await self._emptied.wait(); } }
+}

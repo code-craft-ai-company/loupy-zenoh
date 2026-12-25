@@ -1,0 +1,238 @@
+@mode(host.native)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Derived from Eclipse Zenoh 1.10.2, Copyright (c) 2017-2026 ZettaScale Technology.
+# Ports: zenoh/src/net/runtime/orchestrator.rs (partial)
+# Ports: io/zenoh-transport/src/unicast/manager.rs (partial)
+
+# A router: listens, and carries messages between the clients that connect.
+
+from core.time import (Duration, sleep);
+from net.tcp import (Endpoint, Listener, ListenOptions, Stream, listenAt);
+from system.time import (realtimeNs);
+from zenoh.net.connection import (Connection, nowMs);
+from zenoh.net.locator import (addressOf);
+from zenoh.net.socket_options import (sendAtOnce);
+from zenoh.protocol.core import (CLIENT, QOS_BLOCK, ROUTER, ZenohId, roleName);
+from zenoh.protocol.network import (qosOfMessage);
+from zenoh.protocol.transport import (CLOSE_GENERIC, CLOSE_INVALID, CLOSE_MAX_LINKS, CLOSE_MAX_SESSIONS, CLOSE_UNRESPONSIVE,
+    CLOSE_UNSUPPORTED);
+from zenoh.router.clock import (ntpTime);
+from zenoh.router.tables import (RouterTables);
+from zenoh.transport.link import (LinkConfig, LinkEvent);
+
+pub class RouterConfig {
+    pub let id: ZenohId;
+    pub let listen: list[string];
+    ## Milliseconds of silence after which clients may think the router gone.
+    pub let lease: int;
+    pub let maxSessions: int;
+    ## Milliseconds in which a connection must have become a session.
+    pub let acceptTimeout: int;
+    ## A face that takes nothing for so many milliseconds, while a message waits that must not be dropped, is given up.
+    pub let blockTimeout: int;
+    pub func constructor(id: ZenohId, listen: list[string] = ["tcp/[::]:7447"], lease: int = 10000,
+            maxSessions: int = 1000, acceptTimeout: int = 10000, blockTimeout: int = 5000) {
+        self.id = id;
+        self.listen = listen;
+        self.lease = lease;
+        self.maxSessions = maxSessions;
+        self.acceptTimeout = acceptTimeout;
+        self.blockTimeout = blockTimeout;
+    }
+}
+
+# A connection, and the face that it is in the tables; 0 until it is one.
+class Client {
+    pub let connection: Connection;
+    pub var face: int;
+    pub func constructor(connection: Connection) {
+        self.connection = connection;
+        self.face = 0;
+    }
+    pub safe modifier func become(face: int): void { self.face = face; }
+}
+
+pub class Router {
+    pub let config: RouterConfig;
+    let _tables: RouterTables;
+    let _clients: dict[int, Client];
+    let _log: func(string): void;
+
+    pub func constructor(config: RouterConfig, log: func(string): void) {
+        self.config = config;
+        self._tables = RouterTables(config.id);
+        self._clients = {};
+        self._log = log;
+    }
+
+    ## Listen, and serve who connects. An exception if a locator cannot be listened on.
+    pub async func run(): Task[void] {
+        var listeners: list[Listener] = [];
+        for (locator in self.config.listen) {
+            listeners.push(listenAt(Endpoint.Tcp(addressOf(locator)), ListenOptions()));
+            self._log("listening on " + locator);
+        }
+        await group {
+            for (l in listeners) { spawn self._accept(l); }
+            spawn self._watch();
+        }
+    }
+    async func _accept(l: Listener): Task[void] {
+        await group {
+            while (true) {
+                try {
+                    let s = await l.accept();
+                    spawn self._serve(s);
+                } catch (IoError as e) {
+                    # (such as too many open files)
+                    self._log("cannot accept a connection: " + e.message);
+                    await sleep(Duration.milliseconds(100));
+                }
+            }
+        }
+    }
+    async func _watch(): Task[void] {
+        let t = self._tables;
+        while (true) {
+            await sleep(Duration.milliseconds(50));
+            safe {
+                t.setTime(nowMs(), ntpTime(realtimeNs()));
+                t.tick();
+                let crowded = self._distribute();
+            }
+        }
+    }
+
+    async func _serve(s: Stream): Task[void] {
+        sendAtOnce(s);
+        let c = Client(Connection(s, LinkConfig(self.config.id, ROUTER, self.config.lease), false));
+        try {
+            await group {
+                spawn self._read(c);
+                spawn c.connection.writeAll();
+                spawn c.connection.watch();
+                spawn self._mustOpen(c);
+            }
+        } catch (Exception as e) {
+            self._log("a connection failed: " + e.message);
+        }
+        c.connection.release();
+        if (c.face > 0) {
+            safe { self._leave(c.face); }
+        }
+    }
+    safe modifier func _leave(face: int): void {
+        let t = self._tables;
+        let gone = self._clients.remove(face);
+        t.setTime(nowMs(), ntpTime(realtimeNs()));
+        t.removeFace(face);
+        let crowded = self._distribute();
+    }
+    async func _mustOpen(c: Client): Task[void] {
+        let until = nowMs() + self.config.acceptTimeout;
+        while (c.face == 0 and not c.connection.link.isDown()) {
+            await sleep(Duration.milliseconds(100));
+            if (nowMs() > until and c.face == 0) {
+                safe { c.connection.close(CLOSE_GENERIC); }
+                return;
+            }
+        }
+    }
+    async func _read(c: Client): Task[void] {
+        while (await c.connection.readSome()) {
+            var crowded: list[Crowd] = [];
+            safe { crowded = self._events(c); }
+            for (x in crowded) { await self._waitFor(c, x); }
+        }
+        safe { let last = self._events(c); }
+    }
+    safe modifier func _events(c: Client): list[Crowd] {
+        let t = self._tables;
+        let l = c.connection.link;
+        t.setTime(nowMs(), ntpTime(realtimeNs()));
+        for (e in l.takeEvents()) {
+            match e {
+                LinkEvent.Up(id, role) => { self._enter(c, id, role); }
+                LinkEvent.Message(m) => {
+                    if (c.face > 0) {
+                        try {
+                            t.messageIn(c.face, m);
+                        } catch (Exception as x) {
+                            self._log("face " + c.face.to_string() + " does not keep to the protocol: " + x.message);
+                            c.connection.close(CLOSE_INVALID);
+                        }
+                    }
+                }
+                LinkEvent.Down(why) => { self._log("face " + c.face.to_string() + ": " + why); }
+            }
+        }
+        return self._distribute();
+    }
+    safe modifier func _enter(c: Client, id: ZenohId, role: int): void {
+        let t = self._tables;
+        if (role != CLIENT) {
+            self._log("refused " + roleName(role) + " " + id.text() + ": only clients can connect to this router");
+            c.connection.close(CLOSE_UNSUPPORTED);
+            return;
+        }
+        if (t.hasNode(id)) {
+            self._log("refused " + id.text() + ": it is connected already");
+            c.connection.close(CLOSE_MAX_LINKS);
+            return;
+        }
+        if (t.faceCount() >= self.config.maxSessions) {
+            self._log("refused " + id.text() + ": too many sessions");
+            c.connection.close(CLOSE_MAX_SESSIONS);
+            return;
+        }
+        let face = t.addFace(id, role);
+        let client = c;
+        client.become(face);
+        self._clients.set(face, client);
+        self._log("face " + face.to_string() + ": " + roleName(role) + " " + id.text());
+    }
+
+    # Give the faces what is for them. Those that have too much waiting, for a message that must not be dropped, are returned.
+    safe modifier func _distribute(): list[Crowd] {
+        let t = self._tables;
+        var crowded: list[Crowd] = [];
+        for (o in t.takeOutput()) {
+            match self._clients.get(o.face) {
+                Some(c) => {
+                    c.connection.send(o.message);
+                    let qos = qosOfMessage(o.message);
+                    if ((qos & QOS_BLOCK) != 0 and c.connection.isCrowded(qos)) {
+                        var known = false;
+                        for (x in crowded) { if (x.client.face == c.face and x.qos == qos) { known = true; } }
+                        if (not known) { crowded.push(Crowd(c, qos)); }
+                    }
+                }
+                None => {}
+            }
+        }
+        return crowded;
+    }
+    # Nothing more is read from `from_` until the face has taken some of what waits for it.
+    async func _waitFor(from_: Client, x: Crowd): Task[void] {
+        let to = x.client.connection;
+        let until = nowMs() + self.config.blockTimeout;
+        while (to.isCrowded(x.qos) and not to.link.isDown()) {
+            if (nowMs() > until) {
+                self._log("face " + x.client.face.to_string() + " takes nothing: given up");
+                safe { to.abandon(CLOSE_UNRESPONSIVE); }
+                return;
+            }
+            await from_.connection.pausedWhile(sleepShortly());
+        }
+    }
+}
+async func sleepShortly(): Task[void] { await sleep(Duration.milliseconds(5)); }
+
+class Crowd {
+    pub let client: Client;
+    pub let qos: int;
+    pub func constructor(client: Client, qos: int) {
+        self.client = client;
+        self.qos = qos;
+    }
+}

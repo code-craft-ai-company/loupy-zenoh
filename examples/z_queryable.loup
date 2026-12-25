@@ -1,0 +1,39 @@
+@mode(host.native)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Ports: examples/examples/z_queryable.rs
+
+# Answer every query with one value: `z_queryable [key] [value] [router's locator] [how many queries]`
+
+from system.text import (parseInt, toBytes);
+from zenoh.session.api import (Session, SessionConfig, openSession);
+
+async func work(session: Session, key: string, value: string, most: int): Task[void] {
+    let queryable = session.declareQueryable(key, true);
+    println("Declared Queryable on '" + key + "'");
+    var n = 0;
+    while (most == 0 or n < most) {
+        match await queryable.receive() {
+            Some(q) => {
+                println(">> [Queryable ] Received Query '" + q.key() + "?" + q.parameters() + "'");
+                await q.reply(key, toBytes(value));
+                q.finish();
+                n = n + 1;
+            }
+            None => { break; }
+        }
+    }
+    session.close();
+}
+
+async func main(): Task[void] {
+    let a = args();
+    let key = if (a.length() > 0) { a[0] } else { "demo/example/loup-queryable" };
+    let value = if (a.length() > 1) { a[1] } else { "Queryable from Loup!" };
+    let router = if (a.length() > 2) { a[2] } else { "tcp/127.0.0.1:7447" };
+    let most = if (a.length() > 3) { parseInt(a[3]).unwrap_or(0) } else { 0 };
+    let session = await openSession(SessionConfig(connect=[router]));
+    await group {
+        spawn session.run();
+        spawn work(session, key, value, most);
+    }
+}

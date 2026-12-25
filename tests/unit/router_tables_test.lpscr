@@ -1,0 +1,171 @@
+@mode(host.scripted)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+
+# What a router tells whom, without a network.
+
+from debug.assert import (expect, expectEq);
+from system.text import (toBytes);
+from zenoh.protocol.body import (DataBody, QueryBody, ReplyBody, Value);
+from zenoh.protocol.core import (CLIENT, Encoding, Timestamp, WireExpr, ZenohId, fullExpr);
+from zenoh.protocol.network import (DECLARE_KEYEXPR, DECLARE_QUERYABLE, DECLARE_SUBSCRIBER, DECLARE_TOKEN, Declare, Interest,
+    MODE_CURRENT, MODE_CURRENT_FUTURE, MODE_FINAL, MODE_FUTURE, NetworkMessage, Push, Request, Response, ResponseFinal, TARGET_ALL,
+    TARGET_ALL_COMPLETE, TARGET_BEST_MATCHING, UNDECLARE_QUERYABLE, UNDECLARE_SUBSCRIBER, UNDECLARE_TOKEN, WANTS_AGGREGATE,
+    WANTS_QUERYABLES, WANTS_SUBSCRIBERS, WANTS_TOKENS);
+from zenoh.router.clock import (HybridClock, ntpTime);
+from zenoh.router.tables import (Output, RouterTables);
+
+safe func out(edits t: RouterTables): string {
+    var all: list[string] = [];
+    for (o in t.takeOutput()) {
+        let to = o.face.to_string() + ":";
+        match o.message {
+            NetworkMessage.Data(p) => { all.push(to + "put " + p.key.suffix + (match p.body.timestamp { Some(x) => "", None => " without time" })); }
+            NetworkMessage.Query(q) => { all.push(to + "ask " + q.id.to_string() + " " + q.key.suffix); }
+            NetworkMessage.Answer(a) => { all.push(to + "answer " + a.request.to_string() + " " + a.key.suffix); }
+            NetworkMessage.AnswersEnd(e) => { all.push(to + "end " + e.request.to_string()); }
+            NetworkMessage.Declaration(d) => {
+                all.push(to + "declare " + d.kind.to_string() + " " + d.id.to_string()
+                    + (match d.key { Some(k) => " " + k.suffix, None => "" }) + (if (d.complete) { " complete" } else { "" })
+                    + (if (d.interest >= 0) { " for " + d.interest.to_string() } else { "" }));
+            }
+            _ => { all.push(to + "?"); }
+        }
+    }
+    return all.join(", ");
+}
+safe func withFaces(n: int): RouterTables {
+    let t = RouterTables(ZenohId.parse("f"));
+    t.setTime(0, ntpTime(1700000000000000000));
+    for (var i = 1; i <= n; i = i + 1) { let f = t.addFace(ZenohId.parse(i.to_string()), CLIENT); }
+    return t;
+}
+func declare(kind: int, id: int, key: string, complete: bool = false): NetworkMessage {
+    return NetworkMessage.Declaration(Declare(-1, kind, id, if (key == "") { None } else { Some(fullExpr(key)) }, complete));
+}
+func put(key: string): NetworkMessage { return NetworkMessage.Data(Push(fullExpr(key), 5, DataBody(false, None, Encoding(0), b"x", None, None))); }
+func wish(id: int, mode: int, wants: int, key: string): NetworkMessage {
+    return NetworkMessage.Wish(Interest(id, mode, wants, if (key == "") { None } else { Some(fullExpr(key)) }));
+}
+func ask(id: int, key: string, target: int, timeout: int = 0): NetworkMessage {
+    return NetworkMessage.Query(Request(id, fullExpr(key), 5, target, 0, timeout, QueryBody(0, "", None, None, None)));
+}
+func answer(id: int, key: string): NetworkMessage {
+    let d = DataBody(false, None, Encoding(0), b"v", None, None);
+    return NetworkMessage.Answer(Response(id, fullExpr(key), 5, None, 0, ReplyBody.Sample(0, [], d)));
+}
+func end(id: int): NetworkMessage { return NetworkMessage.AnswersEnd(ResponseFinal(id, 5)); }
+
+safe func test_samples_go_once_to_each_face_that_wants_them() {
+    let t = withFaces(3);
+    t.messageIn(1, declare(DECLARE_SUBSCRIBER, 1, "a/*"));
+    t.messageIn(2, declare(DECLARE_SUBSCRIBER, 1, "a/*"));
+    t.messageIn(2, declare(DECLARE_SUBSCRIBER, 2, "a/b"));
+    expectEq(out(edits: t), "", "nobody wished to know");
+    t.messageIn(3, put("a/b"));
+    expectEq(out(edits: t), "2:put a/b, 1:put a/b", "once each");
+    t.messageIn(1, put("a/b"));
+    expectEq(out(edits: t), "2:put a/b", "not back");
+    t.messageIn(2, declare(UNDECLARE_SUBSCRIBER, 1, ""));
+    t.messageIn(3, put("a/c"));
+    expectEq(out(edits: t), "1:put a/c", "taken back");
+    t.messageIn(3, NetworkMessage.Declaration(Declare(-1, DECLARE_KEYEXPR, 5, Some(fullExpr("a")))));
+    t.messageIn(3, NetworkMessage.Data(Push(WireExpr(5, "/b", true), 5, DataBody(true, None, Encoding(0), b"", None, None))));
+    expectEq(out(edits: t), "2:put a/b, 1:put a/b", "by number");
+    t.removeFace(1);
+    t.messageIn(3, put("a/c"));
+    expectEq(out(edits: t), "", "gone");
+}
+
+safe func test_wishes_for_subscribers() {
+    let t = withFaces(3);
+    t.messageIn(1, declare(DECLARE_SUBSCRIBER, 1, "a/b"));
+    # a publisher's wish: is there anybody?
+    t.messageIn(3, wish(7, MODE_CURRENT_FUTURE, WANTS_SUBSCRIBERS | WANTS_AGGREGATE, "a/*"));
+    expectEq(out(edits: t), "3:declare 2 1 a/* for 7, 3:declare 26 0 for 7", "yes");
+    t.messageIn(2, declare(DECLARE_SUBSCRIBER, 1, "a/c"));
+    t.messageIn(1, declare(UNDECLARE_SUBSCRIBER, 1, ""));
+    expectEq(out(edits: t), "", "still somebody");
+    t.removeFace(2);
+    expectEq(out(edits: t), "3:declare 3 1", "nobody");
+    t.messageIn(1, declare(DECLARE_SUBSCRIBER, 2, "**"));
+    expectEq(out(edits: t), "3:declare 2 2 a/*", "again");
+    t.messageIn(3, wish(7, MODE_FINAL, 0, ""));
+    t.messageIn(1, declare(UNDECLARE_SUBSCRIBER, 2, ""));
+    expectEq(out(edits: t), "", "no longer of interest");
+    # its own do not count
+    t.messageIn(3, declare(DECLARE_SUBSCRIBER, 9, "z"));
+    t.messageIn(3, wish(8, MODE_CURRENT, WANTS_SUBSCRIBERS, ""));
+    expectEq(out(edits: t), "3:declare 26 0 for 8", "nothing");
+}
+
+safe func test_wishes_for_queryables() {
+    let t = withFaces(3);
+    t.messageIn(3, wish(1, MODE_CURRENT_FUTURE, WANTS_QUERYABLES, "a/**"));
+    expectEq(out(edits: t), "3:declare 26 0 for 1", "none");
+    t.messageIn(1, declare(DECLARE_QUERYABLE, 1, "a/b"));
+    t.messageIn(2, declare(DECLARE_QUERYABLE, 1, "a/b", true));
+    expectEq(out(edits: t), "3:declare 4 1 a/b, 3:declare 4 1 a/b complete", "better");
+    t.messageIn(2, declare(UNDECLARE_QUERYABLE, 1, ""));
+    t.messageIn(1, declare(UNDECLARE_QUERYABLE, 1, ""));
+    expectEq(out(edits: t), "3:declare 4 1 a/b, 3:declare 5 1", "worse, gone");
+}
+
+safe func test_liveliness() {
+    let t = withFaces(2);
+    t.messageIn(1, declare(DECLARE_TOKEN, 1, "t/1"));
+    t.messageIn(2, wish(4, MODE_CURRENT_FUTURE, WANTS_TOKENS, "t/*"));
+    expectEq(out(edits: t), "2:declare 6 1 t/1 for 4, 2:declare 26 0 for 4", "there is one");
+    t.messageIn(2, declare(DECLARE_TOKEN, 1, "t/2"));
+    expectEq(out(edits: t), "2:declare 6 2 t/2", "its own, too");
+    t.messageIn(2, wish(5, MODE_CURRENT, WANTS_TOKENS, "t/*"));
+    expectEq(out(edits: t), "2:declare 6 0 t/1 for 5, 2:declare 6 0 t/2 for 5, 2:declare 26 0 for 5", "asked");
+    t.removeFace(1);
+    expectEq(out(edits: t), "2:declare 7 1", "gone with its node");
+}
+
+safe func test_queries() {
+    let t = withFaces(4);
+    t.messageIn(4, ask(9, "q/x", TARGET_BEST_MATCHING));
+    expectEq(out(edits: t), "4:end 9", "nobody");
+    t.messageIn(1, declare(DECLARE_QUERYABLE, 1, "q/*"));
+    t.messageIn(2, declare(DECLARE_QUERYABLE, 1, "q/**"));
+    t.messageIn(4, declare(DECLARE_QUERYABLE, 1, "q/x", true));
+    t.messageIn(4, ask(10, "q/x", TARGET_BEST_MATCHING));
+    expectEq(out(edits: t), "1:ask 1 q/x, 2:ask 1 q/x", "no complete one: all but itself");
+    t.messageIn(1, answer(1, "q/x"));
+    t.messageIn(1, end(1));
+    t.messageIn(1, answer(1, "q/x"));
+    expectEq(out(edits: t), "4:answer 10 q/x", "one is done");
+    t.removeFace(2);
+    expectEq(out(edits: t), "4:end 10", "the other is gone");
+    t.messageIn(3, declare(DECLARE_QUERYABLE, 1, "q/**", true));
+    t.messageIn(4, ask(11, "q/x", TARGET_BEST_MATCHING, 100));
+    expectEq(out(edits: t), "3:ask 1 q/x", "the complete one");
+    t.setTime(99, 0);
+    t.tick();
+    expectEq(out(edits: t), "", "in time");
+    t.setTime(100, 0);
+    t.tick();
+    expectEq(out(edits: t), "4:answer 11 , 4:end 11", "too late");
+    t.messageIn(4, ask(12, "q/x", TARGET_ALL));
+    expectEq(out(edits: t), "1:ask 2 q/x, 3:ask 2 q/x", "all");
+    t.messageIn(4, ask(13, "q/x", TARGET_ALL_COMPLETE));
+    expectEq(out(edits: t), "3:ask 3 q/x", "all complete ones");
+    t.removeFace(4);
+    t.messageIn(3, answer(3, "q/x"));
+    t.messageIn(3, end(3));
+    expectEq(out(edits: t), "", "who asked is gone");
+}
+
+safe func test_clock() {
+    let c = HybridClock(ZenohId.parse("1"));
+    let now = ntpTime(1700000000500000000);
+    expectEq(now, (1700000000 << 32) | 0x80000000, "half a second");
+    let a = c.stamp(now);
+    let b = c.stamp(now);
+    expect(b.compare(a) > 0, "later each time");
+    expectEq(a.millis(), 1700000000500, "the time");
+    expect(c.saw(Timestamp(now + 1000, ZenohId.parse("2")), now), "a little ahead");
+    expect(c.stamp(now).time > now + 1000, "after what was seen");
+    expect(not c.saw(Timestamp(now + 0x100000000, ZenohId.parse("2")), now), "a second ahead");
+}

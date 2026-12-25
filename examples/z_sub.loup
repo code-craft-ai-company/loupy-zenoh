@@ -1,0 +1,38 @@
+@mode(host.native)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+# Ports: examples/examples/z_sub.rs
+
+# Print samples as they come: `z_sub [key expression] [router's locator] [how many]`
+
+from system.text import (parseInt);
+from zenoh.session.api import (Session, SessionConfig, openSession);
+from zenoh.session.types import (Sample);
+
+async func work(session: Session, key: string, most: int): Task[void] {
+    let subscriber = session.declareSubscriber(key);
+    println("Declared Subscriber on '" + key + "'");
+    var n = 0;
+    while (most == 0 or n < most) {
+        match await subscriber.receive() {
+            Some(s) => {
+                let kind = if (s.isDelete()) { "DELETE" } else { "PUT" };
+                println(">> [Subscriber] Received " + kind + " ('" + s.key + "': '" + s.text() + "')");
+                n = n + 1;
+            }
+            None => { break; }
+        }
+    }
+    session.close();
+}
+
+async func main(): Task[void] {
+    let a = args();
+    let key = if (a.length() > 0) { a[0] } else { "demo/example/**" };
+    let router = if (a.length() > 1) { a[1] } else { "tcp/127.0.0.1:7447" };
+    let most = if (a.length() > 2) { parseInt(a[2]).unwrap_or(0) } else { 0 };
+    let session = await openSession(SessionConfig(connect=[router]));
+    await group {
+        spawn session.run();
+        spawn work(session, key, most);
+    }
+}

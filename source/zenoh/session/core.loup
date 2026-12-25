@@ -179,7 +179,7 @@ pub class SessionCore {
         self._deliveries = [];
         return out;
     }
-    pub func hasDeliveries(): bool { return self._deliveries.length() > 0; }
+    pub func hasOutput(): bool { return self._deliveries.length() > 0 or self._messages.length() > 0; }
 
     safe modifier func _fresh(): int {
         let n = self._nextId;
