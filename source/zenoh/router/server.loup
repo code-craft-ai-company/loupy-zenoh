@@ -28,10 +28,11 @@ pub class RouterConfig {
     pub let maxSessions: int;
     ## Milliseconds in which a connection must have become a session.
     pub let acceptTimeout: int;
-    ## A face that takes nothing for so many milliseconds, while a message waits that must not be dropped, is given up.
+    ## A face that takes nothing for so many milliseconds, while a message waits that must not be dropped, is given up. Zenoh's
+    ## clients give up their connection when they have to wait for 5 seconds: the router has to do it before them.
     pub let blockTimeout: int;
     pub func constructor(id: ZenohId, listen: list[string] = ["tcp/[::]:7447"], lease: int = 10000,
-            maxSessions: int = 1000, acceptTimeout: int = 10000, blockTimeout: int = 5000) {
+            maxSessions: int = 1000, acceptTimeout: int = 10000, blockTimeout: int = 4000) {
         self.id = id;
         self.listen = listen;
         self.lease = lease;
@@ -185,6 +186,8 @@ pub class Router {
             c.connection.close(CLOSE_MAX_SESSIONS);
             return;
         }
+        let l = c.connection.link;
+        l.accept();
         let face = t.addFace(id, role);
         let client = c;
         client.become(face);

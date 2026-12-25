@@ -9,6 +9,7 @@ from system.text import (fromHex, toHex);
 from zenoh.protocol.body import (DataBody);
 from zenoh.protocol.core import (CLIENT, Encoding, PRIORITY_CONTROL, PRIORITY_BACKGROUND, QOS_BLOCK, ROUTER, ZenohId, fullExpr);
 from zenoh.protocol.network import (NetworkMessage, Push);
+from zenoh.protocol.transport import (CLOSE_MAX_LINKS);
 from zenoh.transport.link import (Link, LinkConfig, LinkEvent, comesAfter);
 
 func put(key: string, payload: bytes, qos: int): NetworkMessage {
@@ -66,6 +67,7 @@ class Pair {
         let one = carry(edits: self.a, edits: self.b, 0, step);
         let two = carry(edits: self.b, edits: self.a, 0, step);
         let three = carry(edits: self.a, edits: self.b, 0, step);
+        self.b.accept();
         let four = carry(edits: self.b, edits: self.a, 0, step);
     }
 }
@@ -78,6 +80,20 @@ safe func test_handshake() {
         expectEq(described(p.b.takeEvents()), "up a1 2", "b");
         expect(p.a.hasPriorities() and p.b.hasPriorities(), "priorities");
     }
+}
+
+safe func test_who_is_refused_was_never_let_in() {
+    let p = Pair();
+    let one = carry(edits: p.a, edits: p.b, 0);
+    let two = carry(edits: p.b, edits: p.a, 0);
+    let three = carry(edits: p.a, edits: p.b, 0);
+    expectEq(described(p.b.takeEvents()), "up a1 2", "b is asked");
+    expect(not p.b.isUp() and not p.b.hasOutput(), "nothing is said yet");
+    p.b.close(CLOSE_MAX_LINKS);
+    p.b.accept();
+    let bye = carry(edits: p.b, edits: p.a, 0);
+    expect(p.a.isDown(), "a is down");
+    expectEq(described(p.a.takeEvents()), "down: closed by the other side: too many links", "a was never up");
 }
 
 safe func test_messages_in_batches_and_by_priority() {

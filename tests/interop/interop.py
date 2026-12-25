@@ -19,7 +19,7 @@ def config(mode, **more):
     c.insert_json5("mode", '"%s"' % mode)
     c.insert_json5("scouting/multicast/enabled", "false")
     for key, value in more.items():
-        c.insert_json5(key.replace("_", "/"), value)
+        c.insert_json5(key.replace("_", "/", 1), value)
     return c
 
 
@@ -195,6 +195,10 @@ class WithRouter:
         self.keep.undeclare()
         self.assertTrue(eventually(lambda: not publisher.matching_status.matching))
 
+    def test_two_loup_sessions(self):
+        code, lines = self.program("two_sessions", self.locator).end(30)
+        self.assertEqual((code, lines[-1]), (0, "ok"), lines)
+
     def test_query_targets(self):
         a, b, c = self.client(), self.client(), self.client()
         one = a.declare_queryable("k/**", lambda q: q.reply("k/a", "a"), complete=True)
@@ -253,6 +257,16 @@ class WithLoupsRouter(WithRouter, unittest.TestCase):
         self.assertTrue(self.router.has("refused peer"))
         self.assertEqual(list(s.info.routers_zid()), [])
 
+    def test_an_id_that_is_there_already(self):
+        open_ = lambda: zenoh.open(config("client", id='"a1b2"', connect_endpoints='["%s"]' % self.locator, **{"connect_timeout_ms": "700"}))
+        first = open_()
+        with self.assertRaisesRegex(zenoh.ZError, "Unable to connect"):
+            open_().close()
+        first.close()
+        self.assertTrue(self.router.has("closed by the other side"))
+        time.sleep(0.2)
+        open_().close()
+
     def test_garbage_and_silence(self):
         keep = []
         for data in (b"GET / HTTP/1.1\r\n\r\n", b"\xff\xff", b"\x00\x00", b"\x01\x00\x41", b"", bytes(range(256)) * 300):
@@ -285,6 +299,8 @@ class WithLoupsRouter(WithRouter, unittest.TestCase):
             publisher.put(b"z" * 100000)
         self.assertTrue(eventually(lambda: len(good) == 400, 20))
         self.assertTrue(self.router.has("given up"))
+        p.process.send_signal(signal.SIGCONT)
+        self.assertTrue(eventually(lambda: p.process.poll() is not None or sum("client" in x for x in self.router.lines) > 3))
 
 
 if __name__ == "__main__":

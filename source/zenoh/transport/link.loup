@@ -56,6 +56,8 @@ const WAITS_INIT: int = 0;
 const WAITS_OPEN: int = 1;
 const IS_UP: int = 2;
 const IS_DOWN: int = 3;
+# The other side has said all; whether it may come in is for the link's owner to say.
+const WAITS_ACCEPT: int = 9;
 
 ## The highest sequence number of a resolution (two bits of it).
 pub func numberMask(resolution: int): int {
@@ -402,18 +404,22 @@ pub class Link {
         if (not self._opens and o.cookie != self._cookie) { throw ZenohError(E_ZENOH_PROTOCOL, "the cookie is another one"); }
         let peer: ZenohId = self._peer!;
         let first = firstNumberOf(self._config.id, peer, self._mask);
-        if (not self._opens) {
-            let ack = Open(true, self._config.lease, first, b"", []);
-            self._putFirst(TransportMessage.Opening(ack));
-        }
         if (o.firstNumber > self._mask) { throw ZenohError(E_ZENOH_PROTOCOL, "a first number above the agreed resolution"); }
         self._peerLease = o.lease;
         self._outbox = Some(Outbox(self._batch, self._mask, self._qos, first));
         var incoming: list[Incoming] = [];
         for (var i = 0; i < (if (self._qos) { 16 } else { 2 }); i = i + 1) { incoming.push(Incoming(o.firstNumber, self._mask)); }
         self._incoming = incoming;
-        self._state = IS_UP;
+        self._state = if (self._opens) { IS_UP } else { WAITS_ACCEPT };
         self._events.push(LinkEvent.Up(peer, self._peerRole));
+    }
+    ## After `Up`, on the side that did not open the connection: let the other side in. Or `close` the link: the other side,
+    ## which was told nothing yet, then knows that it was refused.
+    pub safe modifier func accept(): void {
+        if (self._state != WAITS_ACCEPT) { return; }
+        self._state = IS_UP;
+        let first = firstNumberOf(self._config.id, self._peer!, self._mask);
+        self._putFirst(TransportMessage.Opening(Open(true, self._config.lease, first, b"", [])));
     }
 }
 

@@ -1,0 +1,149 @@
+@mode(host.native)
+# SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+
+# Two sessions of this port in one program, through a router: `two_sessions <router's locator>`. The last line is "ok" when
+# all is as it should be. tests/interop/interop.py runs it with both routers.
+
+from core.time import (Duration, sleep);
+from io.buffer import (BufferView);
+from system.text import (toBytes);
+from zenoh.error import (ZenohError);
+from zenoh.protocol.body import (Value);
+from zenoh.protocol.core import (Encoding, Qos);
+from zenoh.protocol.network import (TARGET_ALL);
+from zenoh.session.api import (GetOptions, PutOptions, Query, Queryable, Replies, Session, SessionConfig, Subscriber, openSession);
+from zenoh.session.core import (ONLY_REMOTE, ONLY_THIS_SESSION);
+from zenoh.session.types import (Sample);
+
+func check(what: string, got: string, expected: string): void {
+    if (got != expected) {
+        println(what + ": got " + got + ", expected " + expected);
+        exit(1);
+    }
+    println(what);
+}
+
+async func next(s: Subscriber): Task[string] {
+    match await s.receive() {
+        Some(x) => {
+            let a = match x.attachment() { Some(b) => "+" + b.decode(), None => "" };
+            return (if (x.isDelete()) { "delete " } else { "put " }) + x.key + "=" + x.text() + a;
+        }
+        None => { return "end"; }
+    }
+}
+async func all(r: Replies): Task[string] {
+    var out: list[string] = [];
+    while (true) {
+        match await r.next() {
+            Some(x) => {
+                match x.sample {
+                    Some(s) => { out.push((if (s.isDelete()) { "-" } else { "" }) + s.key + "=" + s.text()); }
+                    None => { let e: Value = x.error!; out.push("error " + e.payload.toText()); }
+                }
+            }
+            None => { break; }
+        }
+    }
+    out.sort(func(x: string, y: string): int { return if (x < y) { -1 } else if (x == y) { 0 } else { 1 }; });
+    return out.join(",");
+}
+async func soon(): Task[void] { await sleep(Duration.milliseconds(300)); }
+
+async func answer(q: Queryable): Task[void] {
+    while (true) {
+        match await q.receive() {
+            Some(x) => {
+                let v = match x.question.value { Some(y) => y.payload.toText(), None => "none" };
+                let a = match x.question.attachment { Some(b) => b.decode(), None => "none" };
+                await x.reply("q/a", toBytes(x.parameters() + "/" + v + "/" + a));
+                await x.replyDelete("q/b");
+                x.replyError(b"sorry");
+                x.finish();
+            }
+            None => { return; }
+        }
+    }
+}
+
+async func work(a: Session, b: Session): Task[void] {
+    let sub = b.declareSubscriber("t/*");
+    await soon();
+    let p = a.declarePublisher("t/p", PutOptions(attachment=Some(b"att")));
+    await p.put(b"1");
+    await p.delete();
+    await a.put("t/x", b"2");
+    await a.put("t/x/y", b"not for t/*");
+    check("a publisher puts", await next(sub), "put t/p=1+att");
+    check("a publisher deletes", await next(sub), "delete t/p=+att");
+    check("a session puts", await next(sub), "put t/x=2");
+
+    let own = a.declareSubscriber("t/**");
+    await soon();
+    await a.put("t/x", b"remote", PutOptions(whom=ONLY_REMOTE));
+    await a.put("t/x", b"here", PutOptions(whom=ONLY_THIS_SESSION));
+    await a.put("t/x", b"both");
+    check("not for this session", await next(sub), "put t/x=remote");
+    check("for all", await next(sub), "put t/x=both");
+    check("for this session alone", await next(own), "put t/x=here");
+    check("for this session too", await next(own), "put t/x=both");
+    own.undeclare();
+    check("undeclared", await next(own), "end");
+
+    let q = b.declareQueryable("q/**", true);
+    await group {
+        spawn answer(q);
+        spawn asks(a, b, q);
+    }
+
+    # More than may wait: what is read stops until the program takes some; nothing is lost.
+    for (i in 0..3000) { await a.put("t/n", toBytes(i.to_string()), PutOptions(qos=Qos(block=true))); }
+    await soon();
+    for (i in 0..3000) {
+        let x = await next(sub);
+        if (x != "put t/n=" + i.to_string()) { check("in order", x, i.to_string()); }
+    }
+    println("3000 for a slow subscriber");
+
+    let tokens = b.declareLivelinessSubscriber("live/*");
+    let t = a.declareToken("live/a");
+    check("a token comes", await next(tokens), "put live/a=");
+    check("which there are", await all(b.livelinessGet("live/**")), "live/a=");
+    t.undeclare();
+    check("a token goes", await next(tokens), "delete live/a=");
+
+    var refused = false;
+    try { await a.put("a//b", b""); } catch (ZenohError as e) { refused = true; }
+    check("a bad key", refused.to_string(), "true");
+
+    a.close();
+    b.close();
+    check("closed", await next(sub), "end");
+    refused = false;
+    try { await a.put("a", b""); } catch (ZenohError as e) { refused = true; }
+    check("a closed session", refused.to_string(), "true");
+}
+async func asks(a: Session, b: Session, q: Queryable): Task[void] {
+    await soon();
+    let o = GetOptions(value=Some(Value(Encoding(0), BufferView.of(b"v"))), attachment=Some(b"w"), target=TARGET_ALL);
+    check("a query with all", await all(await a.get("q/*?x=1", o)), "-q/b=,error sorry,q/a=x=1/v/w");
+    check("of one's own", await all(await b.get("q/*")), "-q/b=,error sorry,q/a=/none/none");
+    let r = await a.get("q/*");
+    r.cancel();
+    check("cancelled", await all(r), "");
+    q.undeclare();
+    await soon();
+    check("nobody left", await all(await a.get("q/*")), "");
+}
+
+async func main(): Task[void] {
+    let c = SessionConfig(connect=[args()[0]]);
+    let a = await openSession(c);
+    let b = await openSession(c);
+    await group {
+        spawn a.run();
+        spawn b.run();
+        spawn work(a, b);
+    }
+    println("ok");
+}
