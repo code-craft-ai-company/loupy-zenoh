@@ -48,6 +48,8 @@ Layers 1 to 4 are tested in the interpreter (`tests/unit`), the rest natively (`
   (write a function that returns it, and `let`). `test_much` of `tests/interop/security.py` watches the router's memory.
 - A task of a group that throws before it has waited for anything ends the group only when the other tasks are done. Let it wait
   first, if only for a millisecond (`_shakeInto` in `net/connection.loup`).
+- `loup-build` keeps a program that it built when only the toolchain's own packages changed (`loup.crypto`!). `tools/build.sh` writes a
+  hash of them into the manifest, so that it builds again.
 - A `Buffer` does not grow: `append` throws when it is full.
 - A struct cannot have a class instance in a field, not even an optional one.
 - `let l = self._list;` copies the list. Change it in place: `self._list.push(..)`.

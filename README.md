@@ -51,7 +51,8 @@ Programs run on x86-64 Linux.
 ## Build and try
 
 The Loup toolchain (1.36) must be in `~/.loup/bin`, or in `$LOUP_HOME/bin`, with the package `loup.crypto` 0.1 that belongs to it in
-`share/loup/packages/loup/crypto` beside that `bin`.
+`share/loup/packages/loup/crypto` beside that `bin`. Take it from Loup's sources of 26 December 2026 or later: with an older one, a TLS
+handshake keeps ten times the memory.
 
 ```bash
 tools/build.sh                  # build/zenohd, build/z_put, ...: static executables
@@ -94,7 +95,7 @@ Know this before you rely on it:
   `passwords` lets nobody in.
 - Passwords without TLS: they are not sent, but who listens to a connection can try passwords against it at leisure, and what is
   sent after it is neither secret nor protected.
-- A handshake takes the router about 45 ms, in which it does nothing else, and keeps about 0.3 MB of memory for good. There is no
+- A handshake takes the router about 45 ms, in which it does nothing else, and keeps about 30 kB of memory for good. There is no
   limit to how many somebody can start: do not open such a port to the Internet.
 
 ## Test

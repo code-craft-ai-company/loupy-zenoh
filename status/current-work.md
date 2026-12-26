@@ -32,8 +32,8 @@
 - Large messages are slower than upstream's by a factor of 10 to 30; with TLS they go at 8 to 13 MB/s.
 - TLS: 1.3 only; no resumption, no list of public CAs, certificates are not looked at again while a connection lasts (upstream can
   close it when one expires), no revocation.
-- A TLS handshake keeps about 0.3 MB in the router for good: X25519 and the ECDSA signature of `loup.crypto` keep 60 to 100 kB a call in
-  native programs. It also takes 45 ms of the only processor, and there is no limit to handshakes.
+- A TLS handshake keeps about 30 kB in the router for good, measured with 300 handshakes one after another and `loup.crypto` of
+  26 December 2026; with the package of two days before, 290 kB. It also takes 45 ms of the only processor, and there is no limit to handshakes.
 - `loup.crypto` was not audited; its RSA and AES are not constant in time.
 - Authentication with keys was tried with Zenoh's client at Loup's router, and between Loup's nodes, but not with Loup's client at Zenoh's
   router: a router of upstream's that gets its key from a configuration refuses everybody.
